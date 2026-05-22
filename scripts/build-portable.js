@@ -9,7 +9,11 @@ const PORTABLE_DIR = path.join(DIST_DIR, 'cli-history-hub-portable');
 
 // Clean and create output directory
 if (fs.existsSync(PORTABLE_DIR)) {
-  fs.rmSync(PORTABLE_DIR, { recursive: true });
+  try {
+    fs.rmSync(PORTABLE_DIR, { recursive: true });
+  } catch (err) {
+    console.log('  Warning: Could not remove old directory, will overwrite files...');
+  }
 }
 fs.mkdirSync(PORTABLE_DIR, { recursive: true });
 

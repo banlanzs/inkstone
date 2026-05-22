@@ -46,6 +46,7 @@
           <span id="sessionCount" class="badge"></span>
           <div class="header-actions">
             <button id="projectPromptsBtn" class="btn-sm" title="View all prompts in this project">&#128221; Prompts</button>
+            <button id="exportProjectBtn" class="btn-sm" title="Export all sessions">&#128229; Export</button>
             <button id="refreshSessionsBtn" class="btn-refresh" title="Refresh">&#8635; Refresh</button>
             <select id="branchFilter" class="filter-select">
               <option value="">All Branches</option>
@@ -71,7 +72,10 @@
             <button id="renameBtn" class="btn-icon-sm" title="Rename">&#9998;</button>
           </div>
           <div class="chat-header-right">
-            <button id="resumeBtn" class="btn-sm" title="在终端中恢复此会话">&#9654; Resume</button>
+            <div class="resume-group">
+              <button id="resumeBtn" class="btn-sm" title="在终端中恢复此会话">&#9654; Resume</button>
+              <button id="copyCommandBtn" class="btn-sm btn-icon-only" title="复制恢复命令">&#128203;</button>
+            </div>
             <button id="sessionPromptsBtn" class="btn-sm" title="View prompts only">&#128221; Prompts</button>
             <button id="filesBtn" class="btn-sm hidden" title="File Changes">&#128196; Files <span id="fileCountBadge" class="file-count-badge hidden"></span></button>
             <button id="hideToolOnlyBtn" class="btn-sm active" title="Hide tool-only messages">&#9881; Hide Tools</button>

@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { spawn } = require('child_process');
+const { spawn, exec } = require('child_process');
 
 const app = express();
 const PORT = 3456;
@@ -2196,23 +2196,22 @@ app.get('/api/prompts', (req, res) => {
 function openTerminalWithCommand(projectPath, command) {
   const platform = process.platform;
   if (platform === 'win32') {
-    // Windows：将正斜杠转为反斜杠，cmd.exe 不识别正斜杠路径
-    const winPath = projectPath.replace(/\//g, '\\');
-    // 使用数组参数避免双引号嵌套导致 cmd.exe 解析失败
-    spawn('cmd.exe', ['/c', 'start', 'cmd.exe', '/k', `cd /d "${winPath}" && ${command}`], {
-      detached: true,
-      stdio: 'ignore',
-    }).unref();
+    // Windows：使用 start 命令打开新窗口并执行命令
+    // 直接使用 start 命令，不需要嵌套 cmd.exe
+    const cmd = `start "CLI History Hub" cmd /k "cd /d "${projectPath}" && ${command}"`;
+    exec(cmd, { windowsHide: false });
   } else if (platform === 'darwin') {
     // macOS：用 osascript 调用 Terminal.app 执行脚本
-    const script = `tell application "Terminal" to do script "cd '${projectPath.replace(/'/g, "\\'")}' && ${command.replace(/"/g, '\\"')}"`;
+    const escapedPath = projectPath.replace(/'/g, "\\'");
+    const script = `tell application "Terminal" to do script "cd '${escapedPath}' && ${command}"`;
     spawn('osascript', ['-e', script], {
       detached: true,
       stdio: 'ignore',
     }).unref();
   } else {
     // Linux：用 x-terminal-emulator 打开终端
-    spawn('x-terminal-emulator', ['-e', `bash -c "cd '${projectPath.replace(/'/g, "\\'")}' && ${command}; exec bash"`], {
+    const escapedPath = projectPath.replace(/'/g, "\\'");
+    spawn('x-terminal-emulator', ['-e', `bash -c "cd '${escapedPath}' && ${command}; exec bash"`], {
       detached: true,
       stdio: 'ignore',
     }).unref();
@@ -2264,7 +2263,25 @@ app.post('/api/open-terminal', (req, res) => {
     } else {
       // Claude 项目：通过 getProjectPath 获取实际项目路径
       const dirPath = path.join(PROJECTS_DIR, projectId);
+      console.log('[open-terminal] Claude project dirPath:', dirPath);
       projectPath = getProjectPath(dirPath);
+      console.log('[open-terminal] getProjectPath result:', projectPath);
+      
+      // 如果从 JSONL 文件中无法获取 cwd，则从目录名推断
+      if (!projectPath) {
+        // 目录名格式: D--Documents-Intellij-Project-CS-course-selection-system
+        // 转换为: D:\Documents\Intellij-Project\CS\course-selection-system
+        let inferred = projectId;
+        // 处理盘符（如 D- 变为 D:\）
+        if (/^[A-Z]-/.test(inferred)) {
+          inferred = inferred.charAt(0) + ':\\' + inferred.substring(2);
+        }
+        // 将剩余的 - 替换为 \
+        inferred = inferred.replace(/-/g, '\\');
+        projectPath = inferred;
+        console.log('[open-terminal] Inferred path:', projectPath);
+      }
+      
       if (!projectPath) {
         return res.status(404).json({ error: 'Project path not found' });
       }
@@ -2279,6 +2296,121 @@ app.post('/api/open-terminal', (req, res) => {
     console.log('[open-terminal] projectPath:', projectPath, '| command:', command);
     openTerminalWithCommand(projectPath, command);
     res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/resume-command?projectId=xxx&sessionId=yyy
+// ---------------------------------------------------------------------------
+app.get('/api/resume-command', (req, res) => {
+  try {
+    const { projectId, sessionId } = req.query;
+    if (!projectId || !sessionId) {
+      return res.status(400).json({ error: 'Missing projectId or sessionId' });
+    }
+
+    let command;
+
+    if (isCodexProject(projectId)) {
+      const codexProjects = getCodexProjects();
+      const cp = codexProjects.find(p => p.projectId === projectId);
+      if (!cp) return res.status(404).json({ error: 'Codex project not found' });
+      const sess = cp.sessions.find(s => s.sessionId === sessionId);
+      let realSessionId = sessionId;
+      if (sess && sess.filePath) {
+        const head = readCodexSessionHead(sess.filePath);
+        if (head && head.id) realSessionId = head.id;
+      }
+      command = `codex resume ${realSessionId}`;
+    } else if (isOpenCodeProject(projectId)) {
+      command = `opencode -s ${sessionId}`;
+    } else {
+      command = `claude --resume ${sessionId}`;
+    }
+
+    res.json({ command });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/projects/:pid/export — 导出项目所有会话为 zip
+// ---------------------------------------------------------------------------
+const AdmZip = require('adm-zip');
+
+app.get('/api/projects/:pid/export', async (req, res) => {
+  try {
+    const pid = req.params.pid;
+    let sessions = [];
+
+    // 获取会话列表
+    if (isCodexProject(pid)) {
+      const codexProjects = getCodexProjects();
+      const cp = codexProjects.find(p => p.projectId === pid);
+      if (!cp) return res.status(404).json({ error: 'Project not found' });
+      sessions = cp.sessions.filter(s => {
+        const meta = extractCodexSessionMeta(s.filePath, s.sessionId, s.displayName);
+        return meta && meta.messageCount > 0 && !meta.isDeleted;
+      }).map(s => s.sessionId);
+    } else if (isOpenCodeProject(pid)) {
+      const opencodeProjects = getOpenCodeProjects();
+      const op = opencodeProjects.find(p => p.projectId === pid);
+      if (!op) return res.status(404).json({ error: 'Project not found' });
+      sessions = op.sessions.filter(s => {
+        const meta = readOpenCodeSidecarMeta(s.sessionId);
+        return !meta.isDeleted;
+      }).map(s => s.sessionId);
+    } else {
+      const projectDir = path.join(PROJECTS_DIR, pid);
+      if (!fs.existsSync(projectDir)) return res.status(404).json({ error: 'Project not found' });
+      const files = fs.readdirSync(projectDir).filter(f => f.endsWith('.jsonl'));
+      sessions = files.map(f => f.replace('.jsonl', ''));
+    }
+
+    if (sessions.length === 0) {
+      return res.status(404).json({ error: 'No sessions found' });
+    }
+
+    // 创建 zip
+    const zip = new AdmZip();
+
+    // 添加每个会话
+    for (const sid of sessions) {
+      let content = null;
+
+      if (isCodexProject(pid)) {
+        const filePath = findCodexSessionFile(sid);
+        if (filePath && fs.existsSync(filePath)) {
+          content = fs.readFileSync(filePath, 'utf-8');
+        }
+      } else if (isOpenCodeProject(pid)) {
+        const data = getOpenCodeSessionMessages(sid);
+        if (data) {
+          content = JSON.stringify(data, null, 2);
+        }
+      } else {
+        const jsonlPath = path.join(PROJECTS_DIR, pid, `${sid}.jsonl`);
+        if (fs.existsSync(jsonlPath)) {
+          content = fs.readFileSync(jsonlPath, 'utf-8');
+        }
+      }
+
+      if (content) {
+        zip.addFile(`${sid}.json`, Buffer.from(content, 'utf-8'));
+      }
+    }
+
+    // 设置响应头
+    const projectName = pid.replace(/[\/\\:]/g, '-').substring(0, 50);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${projectName}-sessions.zip"`);
+
+    // 发送 zip
+    const zipBuffer = zip.toBuffer();
+    res.send(zipBuffer);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

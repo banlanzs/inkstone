@@ -656,6 +656,31 @@ body {
   color: var(--text);
 }
 
+/* Resume button group */
+.resume-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.resume-group .btn-sm {
+  border-radius: 0;
+}
+
+.resume-group .btn-sm:first-child {
+  border-radius: 6px 0 0 6px;
+}
+
+.resume-group .btn-sm:last-child {
+  border-radius: 0 6px 6px 0;
+}
+
+.btn-icon-only {
+  padding: 5px 8px;
+  min-width: 32px;
+  text-align: center;
+}
+
 /* Refresh Button */
 .btn-refresh {
   background: var(--bg-tertiary);

@@ -57,6 +57,8 @@
     dom.timelineBackBtn = $('#timelineBackBtn');
     dom.refreshSessionsBtn = $('#refreshSessionsBtn');
     dom.resumeBtn = $('#resumeBtn');
+    dom.copyCommandBtn = $('#copyCommandBtn');
+    dom.exportProjectBtn = $('#exportProjectBtn');
     dom.refreshChatBtn = $('#refreshChatBtn');
     dom.hideToolOnlyBtn = $('#hideToolOnlyBtn');
     dom.toast = $('#toast');
@@ -850,6 +852,55 @@
     }
   }
 
+  /**
+   * 复制恢复会话的命令到剪贴板
+   */
+  async function copyResumeCommand() {
+    if (!state.currentProjectId || !state.currentSessionId) {
+      showToast('No active session', 'error');
+      return;
+    }
+    try {
+      const data = await api('/api/resume-command?projectId=' + encodeURIComponent(state.currentProjectId) + '&sessionId=' + encodeURIComponent(state.currentSessionId));
+      if (data && data.command) {
+        await navigator.clipboard.writeText(data.command);
+        showToast('Command copied: ' + data.command);
+      }
+    } catch (err) {
+      showToast('Failed: ' + err.message, 'error');
+    }
+  }
+
+  /**
+   * 导出项目所有会话为 zip 压缩包
+   */
+  async function exportProject() {
+    if (!state.currentProjectId) {
+      showToast('No project selected', 'error');
+      return;
+    }
+    try {
+      showToast('Exporting...');
+      const response = await fetch('/api/projects/' + encodeURIComponent(state.currentProjectId) + '/export');
+      if (!response.ok) {
+        const err = await response.json();
+        throw new Error(err.error || 'Export failed');
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = state.currentProjectId.replace(/[\/\\:]/g, '-').substring(0, 50) + '-sessions.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('Export complete');
+    } catch (err) {
+      showToast('Export failed: ' + err.message, 'error');
+    }
+  }
+
   function updateFavoriteButton(isFavorite) {
     if (!dom.favoriteBtn) return;
     if (isFavorite) {
@@ -1075,6 +1126,16 @@
     // Resume 按钮：在终端中恢复会话
     if (dom.resumeBtn) {
       dom.resumeBtn.addEventListener('click', resumeSession);
+    }
+
+    // 复制命令按钮
+    if (dom.copyCommandBtn) {
+      dom.copyCommandBtn.addEventListener('click', copyResumeCommand);
+    }
+
+    // 项目导出按钮
+    if (dom.exportProjectBtn) {
+      dom.exportProjectBtn.addEventListener('click', exportProject);
     }
 
     // Global search button
