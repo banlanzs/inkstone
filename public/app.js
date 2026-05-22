@@ -874,14 +874,14 @@
   /**
    * 导出项目所有会话为 zip 压缩包
    */
-  async function exportProject() {
+  async function exportProject(format) {
     if (!state.currentProjectId) {
       showToast('No project selected', 'error');
       return;
     }
     try {
       showToast('Exporting...');
-      const response = await fetch('/api/projects/' + encodeURIComponent(state.currentProjectId) + '/export');
+      const response = await fetch('/api/projects/' + encodeURIComponent(state.currentProjectId) + '/export?format=' + (format || 'json'));
       if (!response.ok) {
         const err = await response.json();
         throw new Error(err.error || 'Export failed');
@@ -898,6 +898,16 @@
       showToast('Export complete');
     } catch (err) {
       showToast('Export failed: ' + err.message, 'error');
+    }
+  }
+
+  /**
+   * 打开项目导出格式选择弹窗
+   */
+  function openExportProjectModal() {
+    var modal = document.getElementById('exportProjectModal');
+    if (modal) {
+      modal.classList.remove('hidden');
     }
   }
 
@@ -1133,9 +1143,38 @@
       dom.copyCommandBtn.addEventListener('click', copyResumeCommand);
     }
 
-    // 项目导出按钮
+    // 项目导出按钮 - 打开格式选择弹窗
     if (dom.exportProjectBtn) {
-      dom.exportProjectBtn.addEventListener('click', exportProject);
+      dom.exportProjectBtn.addEventListener('click', openExportProjectModal);
+    }
+
+    // 项目导出弹窗按钮
+    var exportProjectMdBtn = document.getElementById('exportProjectMdBtn');
+    var exportProjectJsonBtn = document.getElementById('exportProjectJsonBtn');
+    var exportProjectCancelBtn = document.getElementById('exportProjectCancelBtn');
+    var exportProjectModal = document.getElementById('exportProjectModal');
+
+    if (exportProjectMdBtn) {
+      exportProjectMdBtn.addEventListener('click', function () {
+        exportProjectModal.classList.add('hidden');
+        exportProject('markdown');
+      });
+    }
+    if (exportProjectJsonBtn) {
+      exportProjectJsonBtn.addEventListener('click', function () {
+        exportProjectModal.classList.add('hidden');
+        exportProject('json');
+      });
+    }
+    if (exportProjectCancelBtn) {
+      exportProjectCancelBtn.addEventListener('click', function () {
+        exportProjectModal.classList.add('hidden');
+      });
+    }
+    if (exportProjectModal) {
+      exportProjectModal.querySelector('.modal-overlay').addEventListener('click', function () {
+        exportProjectModal.classList.add('hidden');
+      });
     }
 
     // Global search button

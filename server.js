@@ -247,10 +247,14 @@ function getProjectPath(projectDir) {
   for (const jf of files.slice(0, 5)) {
     try {
       const content = fs.readFileSync(path.join(projectDir, jf), 'utf-8');
-      for (const line of content.split('\n').slice(0, 30)) {
+      const lines = content.split('\n');
+      // 遍历所有行查找 cwd，不限制行数
+      for (const line of lines) {
         if (!line.trim()) continue;
-        const obj = JSON.parse(line);
-        if (obj.cwd) return obj.cwd;
+        try {
+          const obj = JSON.parse(line);
+          if (obj.cwd) return obj.cwd;
+        } catch { /* continue */ }
       }
     } catch { /* continue */ }
   }
@@ -1102,6 +1106,20 @@ function getOpenCodeSessionMessages(sessionId) {
 // API ENDPOINTS
 // ===========================================================================
 
+/**
+ * 规范化路径：统一盘符大小写，统一使用 /
+ */
+function normalizePath(p) {
+  if (!p) return p;
+  // 统一使用 /
+  let normalized = p.replace(/\\/g, '/');
+  // 统一盘符为大写（如 d: -> D:）
+  if (/^[a-z]:/.test(normalized)) {
+    normalized = normalized.charAt(0).toUpperCase() + normalized.slice(1);
+  }
+  return normalized;
+}
+
 // ---------------------------------------------------------------------------
 // 1. GET /api/projects
 // ---------------------------------------------------------------------------
@@ -1116,12 +1134,12 @@ app.get('/api/projects', (req, res) => {
       if (sessionCount === 0) continue;
 
       const projectPath = getProjectPath(dirPath);
-      const displayPath = projectPath || dirName.replace(/^-/, '/').replace(/-/g, '/');
+      const displayPath = normalizePath(projectPath || dirName.replace(/^-/, '/').replace(/-/g, '/'));
 
       projects.push({
         id: dirName,
         name: displayPath,
-        shortName: displayPath.split('/').filter(Boolean).slice(-2).join('/') || dirName,
+        shortName: displayPath,
         sessionCount,
         source: 'claude',
       });
@@ -1138,11 +1156,12 @@ app.get('/api/projects', (req, res) => {
       }
       if (sessionCount === 0) continue;
 
-      const displayPath = cp.projectPath || 'unknown';
+      const displayPath = normalizePath(cp.projectPath || 'unknown');
+
       projects.push({
         id: cp.projectId,
         name: displayPath,
-        shortName: displayPath.split('/').filter(Boolean).slice(-2).join('/') || cp.projectId,
+        shortName: displayPath,
         sessionCount,
         source: 'codex',
       });
@@ -1154,11 +1173,12 @@ app.get('/api/projects', (req, res) => {
       const sessionCount = op.sessions.filter(s => !readOpenCodeSidecarMeta(s.sessionId).isDeleted).length;
       if (sessionCount === 0) continue;
 
-      const displayPath = op.projectPath || 'unknown';
+      const displayPath = normalizePath(op.projectPath || 'unknown');
+
       projects.push({
         id: op.projectId,
         name: displayPath,
-        shortName: displayPath.split(/[/\\]/).filter(Boolean).slice(-2).join('/') || op.projectId,
+        shortName: displayPath,
         sessionCount,
         source: 'opencode',
       });
@@ -1900,8 +1920,8 @@ app.get('/api/timeline', (req, res) => {
 
     for (const { dirName, dirPath } of projectDirs) {
       const projectPath = getProjectPath(dirPath);
-      const projectName = projectPath || dirName.replace(/^-/, '/').replace(/-/g, '/');
-      const shortName = (projectPath || dirName).split('/').filter(Boolean).slice(-2).join('/') || dirName;
+      const projectName = normalizePath(projectPath || dirName.replace(/^-/, '/').replace(/-/g, '/'));
+      const shortName = projectName;
 
       const sessions = scanProjectSessions(dirPath);
 
@@ -1934,7 +1954,7 @@ app.get('/api/timeline', (req, res) => {
     // Add Codex sessions to the timeline
     const codexProjectsTimeline = getCodexProjects();
     for (const cp of codexProjectsTimeline) {
-      const shortName = cp.projectPath.split('/').filter(Boolean).slice(-2).join('/') || cp.projectId;
+      const shortName = normalizePath(cp.projectPath);
 
       for (const sess of cp.sessions) {
         const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName);
@@ -2374,32 +2394,45 @@ app.get('/api/projects/:pid/export', async (req, res) => {
       return res.status(404).json({ error: 'No sessions found' });
     }
 
-    // 创建 zip
+    const format = req.query.format || 'json';
     const zip = new AdmZip();
 
     // 添加每个会话
     for (const sid of sessions) {
       let content = null;
+      let filename = `${sid}.${format === 'markdown' ? 'md' : 'json'}`;
 
-      if (isCodexProject(pid)) {
-        const filePath = findCodexSessionFile(sid);
-        if (filePath && fs.existsSync(filePath)) {
-          content = fs.readFileSync(filePath, 'utf-8');
-        }
-      } else if (isOpenCodeProject(pid)) {
-        const data = getOpenCodeSessionMessages(sid);
-        if (data) {
-          content = JSON.stringify(data, null, 2);
+      if (format === 'markdown') {
+        // Markdown 格式
+        if (isCodexProject(pid)) {
+          content = buildCodexMarkdown(sid);
+        } else if (isOpenCodeProject(pid)) {
+          content = buildOpenCodeMarkdown(sid);
+        } else {
+          content = buildClaudeMarkdown(pid, sid);
         }
       } else {
-        const jsonlPath = path.join(PROJECTS_DIR, pid, `${sid}.jsonl`);
-        if (fs.existsSync(jsonlPath)) {
-          content = fs.readFileSync(jsonlPath, 'utf-8');
+        // JSON 格式
+        if (isCodexProject(pid)) {
+          const filePath = findCodexSessionFile(sid);
+          if (filePath && fs.existsSync(filePath)) {
+            content = fs.readFileSync(filePath, 'utf-8');
+          }
+        } else if (isOpenCodeProject(pid)) {
+          const data = getOpenCodeSessionMessages(sid);
+          if (data) {
+            content = JSON.stringify(data, null, 2);
+          }
+        } else {
+          const jsonlPath = path.join(PROJECTS_DIR, pid, `${sid}.jsonl`);
+          if (fs.existsSync(jsonlPath)) {
+            content = fs.readFileSync(jsonlPath, 'utf-8');
+          }
         }
       }
 
       if (content) {
-        zip.addFile(`${sid}.json`, Buffer.from(content, 'utf-8'));
+        zip.addFile(filename, Buffer.from(content, 'utf-8'));
       }
     }
 
@@ -2415,6 +2448,125 @@ app.get('/api/projects/:pid/export', async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+// 辅助函数：构建 Claude 会话的 Markdown
+function buildClaudeMarkdown(pid, sid) {
+  const jsonlPath = path.join(PROJECTS_DIR, pid, `${sid}.jsonl`);
+  if (!fs.existsSync(jsonlPath)) return null;
+
+  const { messages, customNameFromJsonl } = parseSessionMessages(jsonlPath);
+  const sidecar = readSidecarMeta(path.join(PROJECTS_DIR, pid), sid);
+  const title = sidecar.customName || customNameFromJsonl || sid;
+
+  const lines = [];
+  lines.push('# Session: ' + title);
+  lines.push('---');
+  lines.push('');
+
+  messages.forEach(function (msg) {
+    if (msg.type === 'user') {
+      lines.push('## User');
+      lines.push('');
+      lines.push(msg.text || '');
+      lines.push('');
+    } else if (msg.type === 'assistant') {
+      var modelLabel = msg.model || 'Claude';
+      lines.push('## Assistant (' + modelLabel + ')');
+      lines.push('');
+
+      if (msg.blocks && msg.blocks.length > 0) {
+        msg.blocks.forEach(function (block) {
+          if (block.type === 'text') {
+            lines.push(block.text || '');
+            lines.push('');
+          } else if (block.type === 'thinking') {
+            lines.push('> *[Thinking]*: ' + (block.text || '').substring(0, 200) + '...');
+            lines.push('');
+          } else if (block.type === 'tool_use') {
+            lines.push('> *[Tool: ' + (block.name || 'unknown') + ']*');
+            lines.push('');
+          }
+        });
+      }
+    }
+  });
+
+  return lines.join('\n');
+}
+
+// 辅助函数：构建 OpenCode 会话的 Markdown
+function buildOpenCodeMarkdown(sid) {
+  const data = getOpenCodeSessionMessages(sid);
+  if (!data) return null;
+
+  const title = data.customName || data.title || sid;
+  const lines = [];
+  lines.push('# Session: ' + title);
+  lines.push('---');
+  lines.push('');
+
+  (data.messages || []).forEach(function (msg) {
+    var isUser = msg.role === 'user';
+    if (isUser) {
+      lines.push('## User');
+      lines.push('');
+    } else {
+      var modelStr = msg.modelID || data.model?.modelID || 'Assistant';
+      lines.push('## Assistant (' + modelStr + ')');
+      lines.push('');
+    }
+
+    (msg.parts || []).forEach(function (part) {
+      if (part.type === 'text' && part.text) {
+        lines.push(part.text);
+        lines.push('');
+      } else if (part.type === 'reasoning' && part.text) {
+        lines.push('> *[Thinking]*: ' + part.text.substring(0, 200) + '...');
+        lines.push('');
+      } else if (part.type === 'tool' && part.tool) {
+        lines.push('> *[Tool: ' + part.tool + ']*');
+        lines.push('');
+      }
+    });
+  });
+
+  return lines.join('\n');
+}
+
+// 辅助函数：构建 Codex 会话的 Markdown
+function buildCodexMarkdown(sid) {
+  const filePath = findCodexSessionFile(sid);
+  if (!filePath || !fs.existsSync(filePath)) return null;
+
+  const content = fs.readFileSync(filePath, 'utf-8');
+  const lines = [];
+  lines.push('# Session: ' + sid);
+  lines.push('---');
+  lines.push('');
+
+  content.split('\n').forEach(function (line) {
+    if (!line.trim()) return;
+    try {
+      const obj = JSON.parse(line);
+      if (obj.type === 'event_msg' && obj.payload) {
+        var p = obj.payload;
+        if (p.type === 'user_message') {
+          lines.push('## User');
+          lines.push('');
+          lines.push(typeof p.message === 'string' ? p.message : JSON.stringify(p.message));
+          lines.push('');
+        } else if (p.type === 'agent_message') {
+          lines.push('## Assistant');
+          lines.push('');
+          lines.push(typeof p.message === 'string' ? p.message : JSON.stringify(p.message));
+          lines.push('');
+        }
+      }
+    } catch { /* ignore */ }
+  });
+
+  return lines.join('\n');
+}
 
 // ===========================================================================
 // Start server
