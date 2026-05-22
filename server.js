@@ -599,8 +599,10 @@ function readCodexSessionHead(filePath) {
     const buf = Buffer.alloc(Math.min(CHUNK_SIZE, stat.size));
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
     fs.closeSync(fd);
-    // 使用正则表达式分割行，兼容不同换行符
-    const lines = buf.toString('utf-8', 0, bytesRead).split(/\r?\n/);
+    const content = buf.toString('utf-8', 0, bytesRead);
+    
+    // 使用 readline 风格的行读取，兼容不同换行符
+    const lines = content.split(/\r?\n/);
 
     let id = null;
     let cwd = null;
@@ -610,8 +612,40 @@ function readCodexSessionHead(filePath) {
     for (const line of lines) {
       if (!line.trim()) continue;
 
+      // 尝试解析 JSON，如果失败则尝试提取第一个 JSON 对象
       let obj;
-      try { obj = JSON.parse(line); } catch { continue; }
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        // 尝试找到第一个完整的 JSON 对象
+        try {
+          let depth = 0;
+          let inString = false;
+          let escape = false;
+          let jsonEnd = -1;
+          
+          for (let i = 0; i < line.length; i++) {
+            const ch = line[i];
+            if (escape) { escape = false; continue; }
+            if (ch === '\\') { escape = true; continue; }
+            if (ch === '"') { inString = !inString; continue; }
+            if (inString) continue;
+            if (ch === '{') depth++;
+            if (ch === '}') {
+              depth--;
+              if (depth === 0) { jsonEnd = i + 1; break; }
+            }
+          }
+          
+          if (jsonEnd > 0) {
+            obj = JSON.parse(line.substring(0, jsonEnd));
+          } else {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
 
       if (obj.type === 'session_meta' && obj.payload) {
         id = obj.payload.id || id;
@@ -735,7 +769,38 @@ function extractCodexSessionMeta(filePath, sessionId, displayName) {
     for (const line of lines) {
       if (!line.trim()) continue;
       let obj;
-      try { obj = JSON.parse(line); } catch { continue; }
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        // 尝试找到第一个完整的 JSON 对象
+        try {
+          let depth = 0;
+          let inString = false;
+          let escape = false;
+          let jsonEnd = -1;
+          
+          for (let i = 0; i < line.length; i++) {
+            const ch = line[i];
+            if (escape) { escape = false; continue; }
+            if (ch === '\\') { escape = true; continue; }
+            if (ch === '"') { inString = !inString; continue; }
+            if (inString) continue;
+            if (ch === '{') depth++;
+            if (ch === '}') {
+              depth--;
+              if (depth === 0) { jsonEnd = i + 1; break; }
+            }
+          }
+          
+          if (jsonEnd > 0) {
+            obj = JSON.parse(line.substring(0, jsonEnd));
+          } else {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
 
       if (obj.type === 'session_meta' && obj.payload) {
         model = obj.payload.model || model;
@@ -1122,70 +1187,123 @@ function normalizePath(p) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. GET /api/projects
+// 合并项目的 ID 映射：主ID -> 所有ID列表
 // ---------------------------------------------------------------------------
-app.get('/api/projects', (req, res) => {
-  try {
-    const projectDirs = listProjectDirs();
-    const projects = [];
+const mergedProjectIds = new Map(); // 主ID -> [所有ID]
 
-    for (const { dirName, dirPath } of projectDirs) {
-      const sessions = scanProjectSessions(dirPath);
-      const sessionCount = sessions.length;
-      if (sessionCount === 0) continue;
+// ---------------------------------------------------------------------------
+// 获取合并后的项目列表（按项目路径分组）
+// ---------------------------------------------------------------------------
+function getMergedProjects() {
+  const projectDirs = listProjectDirs();
+  const projects = [];
+  mergedProjectIds.clear();
 
-      const projectPath = getProjectPath(dirPath);
-      const displayPath = normalizePath(projectPath || dirName.replace(/^-/, '/').replace(/-/g, '/'));
+  // Claude 项目（按路径合并）
+  const claudeMap = new Map();
+  for (const { dirName, dirPath } of projectDirs) {
+    const sessions = scanProjectSessions(dirPath);
+    const sessionCount = sessions.length;
+    if (sessionCount === 0) continue;
 
-      projects.push({
+    const projectPath = getProjectPath(dirPath);
+    const displayPath = normalizePath(projectPath || dirName.replace(/^-/, '/').replace(/-/g, '/'));
+
+    if (claudeMap.has(displayPath)) {
+      claudeMap.get(displayPath).sessionCount += sessionCount;
+      claudeMap.get(displayPath).ids.push(dirName);
+    } else {
+      claudeMap.set(displayPath, {
         id: dirName,
+        ids: [dirName],
         name: displayPath,
         shortName: displayPath,
         sessionCount,
         source: 'claude',
       });
     }
+  }
+  for (const [key, proj] of claudeMap) {
+    projects.push(proj);
+    if (proj.ids.length > 1) {
+      mergedProjectIds.set(proj.id, proj.ids);
+    }
+  }
 
-    // Merge Codex projects
-    const codexProjects = getCodexProjects();
-    for (const cp of codexProjects) {
-      // Count only sessions with actual messages (consistent with sessions-full filter)
-      var sessionCount = 0;
-      for (const sess of cp.sessions) {
-        const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName);
-        if (meta && meta.messageCount > 0 && !meta.isDeleted) sessionCount++;
-      }
-      if (sessionCount === 0) continue;
+  // Codex 项目（按路径合并）
+  const codexMap = new Map();
+  const codexProjects = getCodexProjects();
+  for (const cp of codexProjects) {
+    var sessionCount = 0;
+    for (const sess of cp.sessions) {
+      const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName);
+      if (meta && meta.messageCount > 0 && !meta.isDeleted) sessionCount++;
+    }
+    if (sessionCount === 0) continue;
 
-      const displayPath = normalizePath(cp.projectPath || 'unknown');
+    const displayPath = normalizePath(cp.projectPath || 'unknown');
 
-      projects.push({
+    if (codexMap.has(displayPath)) {
+      codexMap.get(displayPath).sessionCount += sessionCount;
+      codexMap.get(displayPath).ids.push(cp.projectId);
+    } else {
+      codexMap.set(displayPath, {
         id: cp.projectId,
+        ids: [cp.projectId],
         name: displayPath,
         shortName: displayPath,
         sessionCount,
         source: 'codex',
       });
     }
+  }
+  for (const [key, proj] of codexMap) {
+    projects.push(proj);
+    if (proj.ids.length > 1) {
+      mergedProjectIds.set(proj.id, proj.ids);
+    }
+  }
 
-    // Merge OpenCode projects
-    const opencodeProjects = getOpenCodeProjects();
-    for (const op of opencodeProjects) {
-      const sessionCount = op.sessions.filter(s => !readOpenCodeSidecarMeta(s.sessionId).isDeleted).length;
-      if (sessionCount === 0) continue;
+  // OpenCode 项目（按路径合并）
+  const opencodeMap = new Map();
+  const opencodeProjects = getOpenCodeProjects();
+  for (const op of opencodeProjects) {
+    const sessionCount = op.sessions.filter(s => !readOpenCodeSidecarMeta(s.sessionId).isDeleted).length;
+    if (sessionCount === 0) continue;
 
-      const displayPath = normalizePath(op.projectPath || 'unknown');
+    const displayPath = normalizePath(op.projectPath || 'unknown');
 
-      projects.push({
+    if (opencodeMap.has(displayPath)) {
+      opencodeMap.get(displayPath).sessionCount += sessionCount;
+      opencodeMap.get(displayPath).ids.push(op.projectId);
+    } else {
+      opencodeMap.set(displayPath, {
         id: op.projectId,
+        ids: [op.projectId],
         name: displayPath,
         shortName: displayPath,
         sessionCount,
         source: 'opencode',
       });
     }
+  }
+  for (const [key, proj] of opencodeMap) {
+    projects.push(proj);
+    if (proj.ids.length > 1) {
+      mergedProjectIds.set(proj.id, proj.ids);
+    }
+  }
 
-    projects.sort((a, b) => b.sessionCount - a.sessionCount);
+  projects.sort((a, b) => b.sessionCount - a.sessionCount);
+  return projects;
+}
+
+// ---------------------------------------------------------------------------
+// 1. GET /api/projects
+// ---------------------------------------------------------------------------
+app.get('/api/projects', (req, res) => {
+  try {
+    const projects = getMergedProjects();
     res.json(projects);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1202,14 +1320,19 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
     // Handle Codex projects
     if (isCodexProject(pid)) {
       const codexProjects = getCodexProjects();
-      const cp = codexProjects.find(p => p.projectId === pid);
-      if (!cp) return res.json([]);
-
+      
+      // 查找所有匹配的项目 ID（包括合并项目的其他 ID）
+      const allIds = mergedProjectIds.get(pid) || [pid];
+      
       const sessions = [];
-      for (const sess of cp.sessions) {
-        const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName);
-        if (meta && meta.messageCount > 0 && !meta.isDeleted) {
-          sessions.push(meta);
+      for (const cp of codexProjects) {
+        if (allIds.includes(cp.projectId)) {
+          for (const sess of cp.sessions) {
+            const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName);
+            if (meta && meta.messageCount > 0 && !meta.isDeleted) {
+              sessions.push(meta);
+            }
+          }
         }
       }
       sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
@@ -1219,7 +1342,6 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
     // Handle OpenCode projects
     if (isOpenCodeProject(pid)) {
       const opencodeProjects = getOpenCodeProjects();
-      const projectId = pid.replace('opencode:', '');
       const op = opencodeProjects.find(p => p.projectId === pid);
       if (!op) return res.json([]);
 
@@ -2581,4 +2703,6 @@ app.listen(PORT, () => {
   if (fs.existsSync(OPENCODE_DB_PATH)) {
     console.log(`Reading OpenCode data from: ${OPENCODE_DB_PATH}`);
   }
+  // 初始化合并项目 ID 映射
+  getMergedProjects();
 });

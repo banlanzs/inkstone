@@ -254,7 +254,7 @@
     if (!dom.projectList) return;
     dom.projectList.innerHTML = '';
 
-    // Split by source
+    // 按数据源分组显示
     var claudeProjects = [];
     var codexProjects = [];
     var opencodeProjects = [];
@@ -316,6 +316,7 @@
       if (proj.id === state.currentProjectId) {
         item.classList.add('active');
       }
+
       item.innerHTML =
         '<span class="project-name">' + escapeHtml(proj.shortName || proj.name) + '</span>' +
         '<span class="badge">' + escapeHtml(String(proj.sessionCount)) + '</span>';

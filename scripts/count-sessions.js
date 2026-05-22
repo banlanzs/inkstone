@@ -27,12 +27,20 @@ async function getApiCounts() {
       res.on('end', () => {
         try {
           const projects = JSON.parse(data);
-          const counts = { claude: 0, codex: 0, opencode: 0, total: 0 };
+          const counts = { claude: 0, codex: 0, opencode: 0, total: 0, merged: 0 };
           for (const p of projects) {
-            if (p.source === 'claude') counts.claude += p.sessionCount;
-            else if (p.source === 'codex') counts.codex += p.sessionCount;
-            else if (p.source === 'opencode') counts.opencode += p.sessionCount;
-            counts.total += p.sessionCount;
+            // 合并项目包含多个数据源
+            if (p.sources && p.sources.length > 1) {
+              counts.merged++;
+              // 合并项目的会话数无法按数据源区分，只计入总数
+              counts.total += p.sessionCount;
+            } else {
+              // 单数据源项目
+              if (p.source === 'claude') counts.claude += p.sessionCount;
+              else if (p.source === 'codex') counts.codex += p.sessionCount;
+              else if (p.source === 'opencode') counts.opencode += p.sessionCount;
+              counts.total += p.sessionCount;
+            }
           }
           resolve(counts);
         } catch (err) {
@@ -128,15 +136,12 @@ async function main() {
 
     // 5. 对比
     console.log('\n=== 对比结果 ===');
-    const diffClaude = claudeTotal - apiCounts.claude;
-    const diffCodex = codexTotal - apiCounts.codex;
-    const diffOpenCode = opencodeTotal - apiCounts.opencode;
     const diffTotal = rawTotal - apiCounts.total;
 
-    console.log(`  Claude Code: ${claudeTotal} vs ${apiCounts.claude} (${diffClaude === 0 ? '✓ 一致' : `差 ${diffClaude}`})`);
-    console.log(`  Codex CLI: ${codexTotal} vs ${apiCounts.codex} (${diffCodex === 0 ? '✓ 一致' : `差 ${diffCodex}`})`);
-    console.log(`  OpenCode: ${opencodeTotal} vs ${apiCounts.opencode} (${diffOpenCode === 0 ? '✓ 一致' : `差 ${diffOpenCode}`})`);
-    console.log(`  总计: ${rawTotal} vs ${apiCounts.total} (${diffTotal === 0 ? '✓ 一致' : `差 ${diffTotal}`})`);
+    console.log(`  原始总计: ${rawTotal} (Claude ${claudeTotal} + Codex ${codexTotal} + OpenCode ${opencodeTotal})`);
+    console.log(`  API 总计: ${apiCounts.total} (${apiCounts.merged} 个合并项目)`);
+    console.log(`  差异: ${diffTotal === 0 ? '✓ 一致' : `差 ${diffTotal}`}`);
+    console.log('\n  注: 合并项目将同一目录的不同数据源会话合并显示');
   } catch (err) {
     console.log(`  无法连接 API: ${err.message}`);
     console.log('  请先启动服务: node server.js');

@@ -280,6 +280,38 @@ body {
   box-shadow: 0 0 6px rgba(88, 166, 255, 0.4);
 }
 
+/* Project item source dots */
+.project-sources {
+  display: inline-flex;
+  gap: 3px;
+  margin-right: 6px;
+}
+
+.source-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.source-dot.claude {
+  background: #a371f7;
+}
+
+.source-dot.codex {
+  background: #7ee787;
+}
+
+.source-dot.opencode {
+  background: #58a6ff;
+}
+
+.project-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .project-group-count {
   margin-left: auto;
   font-size: 10px;
