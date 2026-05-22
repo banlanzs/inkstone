@@ -28,3 +28,6 @@ session-meta/
 .cache/
 tmp/
 .claude/worktrees/
+
+#
+dist/
