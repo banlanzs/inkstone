@@ -15,7 +15,8 @@
   ],
   "scripts": {
     "start": "node server.js",
-    "build": "pkg . --targets node18-macos-arm64,node18-macos-x64,node18-linux-x64,node18-win-x64 --output dist/cli-history-hub"
+    "build": "pkg . --targets node18-macos-arm64,node18-macos-x64,node18-linux-x64,node18-win-x64 --output dist/cli-history-hub",
+    "build:portable": "node scripts/build-portable.js"
   },
   "pkg": {
     "assets": [
@@ -49,6 +50,7 @@
     "express": "^4.21.0"
   },
   "devDependencies": {
+    "@vercel/ncc": "^0.38.4",
     "@yao-pkg/pkg": "^6.0.0"
   },
   "engines": {
