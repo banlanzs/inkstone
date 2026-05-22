@@ -64,7 +64,7 @@ function isInternalFirstPrompt(text) {
  * @returns {boolean} true 表示是内部会话，应被过滤
  */
 function checkInternalContent(content) {
-  for (const line of content.split('\n')) {
+  for (const line of content.split(/\r?\n/)) {
     if (!line.trim()) continue;
     let obj;
     try { obj = JSON.parse(line); } catch { continue; }
@@ -110,7 +110,7 @@ function writeSidecarMeta(projectDir, sessionId, meta) {
 function extractSessionMeta(filePath, sessionId, projectDir) {
   try {
     const content = fs.readFileSync(filePath, 'utf-8');
-    const lines = content.split('\n');
+    const lines = content.split(/\r?\n/);
 
     let firstPrompt = null;
     let customNameFromJsonl = null;
@@ -247,7 +247,7 @@ function getProjectPath(projectDir) {
   for (const jf of files.slice(0, 5)) {
     try {
       const content = fs.readFileSync(path.join(projectDir, jf), 'utf-8');
-      const lines = content.split('\n');
+      const lines = content.split(/\r?\n/);
       // 遍历所有行查找 cwd，不限制行数
       for (const line of lines) {
         if (!line.trim()) continue;
@@ -266,7 +266,7 @@ function getProjectPath(projectDir) {
 // ---------------------------------------------------------------------------
 function parseSessionMessages(filePath) {
   const content = fs.readFileSync(filePath, 'utf-8');
-  const lines = content.split('\n');
+  const lines = content.split(/\r?\n/);
   const rawMessages = [];
   let customNameFromJsonl = null;
 
@@ -529,7 +529,7 @@ function readCodexSessionIndex() {
   try {
     if (!fs.existsSync(CODEX_INDEX_PATH)) return indexMap;
     const content = fs.readFileSync(CODEX_INDEX_PATH, 'utf-8');
-    for (const line of content.split('\n')) {
+    for (const line of content.split(/\r?\n/)) {
       if (!line.trim()) continue;
       try {
         const obj = JSON.parse(line);
@@ -599,7 +599,8 @@ function readCodexSessionHead(filePath) {
     const buf = Buffer.alloc(Math.min(CHUNK_SIZE, stat.size));
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
     fs.closeSync(fd);
-    const lines = buf.toString('utf-8', 0, bytesRead).split('\n');
+    // 使用正则表达式分割行，兼容不同换行符
+    const lines = buf.toString('utf-8', 0, bytesRead).split(/\r?\n/);
 
     let id = null;
     let cwd = null;
@@ -723,7 +724,7 @@ function extractCodexSessionMeta(filePath, sessionId, displayName) {
 
   try {
     const content = fs.readFileSync(filePath, 'utf-8');
-    const lines = content.split('\n');
+    const lines = content.split(/\r?\n/);
 
     let firstPrompt = null;
     let created = null;
@@ -808,7 +809,7 @@ function extractCodexSessionMeta(filePath, sessionId, displayName) {
  */
 function parseCodexMessages(filePath) {
   const content = fs.readFileSync(filePath, 'utf-8');
-  const lines = content.split('\n');
+  const lines = content.split(/\r?\n/);
   const rawEvents = [];
   let sessionMeta = null;
 
@@ -1462,7 +1463,7 @@ app.get('/api/search', (req, res) => {
         if (checkInternalContent(content)) continue;
         let sessionName = sidecar.customName || null;
 
-        for (const line of content.split('\n')) {
+        for (const line of content.split(/\r?\n/)) {
           if (results.length >= MAX_RESULTS) break;
           if (!line.trim()) continue;
 
@@ -1542,7 +1543,7 @@ app.get('/api/search', (req, res) => {
           let content;
           try { content = fs.readFileSync(sess.filePath, 'utf-8'); } catch { continue; }
 
-          for (const line of content.split('\n')) {
+          for (const line of content.split(/\r?\n/)) {
             if (results.length >= MAX_RESULTS) break;
             if (!line.trim()) continue;
 
@@ -1640,7 +1641,7 @@ app.get('/api/stats', (req, res) => {
 
         let sessionHasMessages = false;
 
-        for (const line of content.split('\n')) {
+        for (const line of content.split(/\r?\n/)) {
           if (!line.trim()) continue;
           let obj;
           try { obj = JSON.parse(line); } catch { continue; }
@@ -1729,7 +1730,7 @@ app.get('/api/stats', (req, res) => {
 
         let sessionHasMessages = false;
 
-        for (const line of content.split('\n')) {
+        for (const line of content.split(/\r?\n/)) {
           if (!line.trim()) continue;
           let obj;
           try { obj = JSON.parse(line); } catch { continue; }
@@ -2001,7 +2002,7 @@ app.get('/api/timeline', (req, res) => {
         try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
         if (checkInternalContent(content)) continue;
 
-        for (const line of content.split('\n')) {
+        for (const line of content.split(/\r?\n/)) {
           if (!line.trim()) continue;
           let obj;
           try { obj = JSON.parse(line); } catch { continue; }
@@ -2109,7 +2110,7 @@ app.get('/api/prompts', (req, res) => {
         const sidecar = readSidecarMeta(dirPath, sessionId);
         let sessionName = sidecar.customName || null;
 
-        for (const line of content.split('\n')) {
+        for (const line of content.split(/\r?\n/)) {
           if (!line.trim()) continue;
 
           let obj;
@@ -2160,7 +2161,7 @@ app.get('/api/prompts', (req, res) => {
         let content;
         try { content = fs.readFileSync(sess.filePath, 'utf-8'); } catch { continue; }
 
-        for (const line of content.split('\n')) {
+        for (const line of content.split(/\r?\n/)) {
           if (!line.trim()) continue;
           let obj;
           try { obj = JSON.parse(line); } catch { continue; }
@@ -2544,7 +2545,7 @@ function buildCodexMarkdown(sid) {
   lines.push('---');
   lines.push('');
 
-  content.split('\n').forEach(function (line) {
+  content.split(/\r?\n/).forEach(function (line) {
     if (!line.trim()) return;
     try {
       const obj = JSON.parse(line);
