@@ -254,82 +254,159 @@
     if (!dom.projectList) return;
     dom.projectList.innerHTML = '';
 
-    // 按数据源分组显示
-    var claudeProjects = [];
-    var codexProjects = [];
-    var opencodeProjects = [];
-    for (var i = 0; i < state.projects.length; i++) {
-      if (state.projects[i].source === 'codex') {
-        codexProjects.push(state.projects[i]);
-      } else if (state.projects[i].source === 'opencode') {
-        opencodeProjects.push(state.projects[i]);
-      } else {
-        claudeProjects.push(state.projects[i]);
-      }
-    }
-
-    // Render Claude Code group
-    if (claudeProjects.length > 0) {
-      renderProjectGroup(dom.projectList, 'Claude Code', 'claude', claudeProjects);
-    }
-
-    // Render Codex group
-    if (codexProjects.length > 0) {
-      renderProjectGroup(dom.projectList, 'Codex CLI', 'codex', codexProjects);
-    }
-
-    // Render OpenCode group
-    if (opencodeProjects.length > 0) {
-      renderProjectGroup(dom.projectList, 'OpenCode', 'opencode', opencodeProjects);
-    }
+    var tree = buildPathTree(state.projects);
+    var fragment = document.createDocumentFragment();
+    renderTreeNode(fragment, tree, 0);
+    dom.projectList.appendChild(fragment);
   }
 
-  function renderProjectGroup(container, label, source, projects) {
-    var wrapper = document.createElement('div');
-    wrapper.className = 'project-group-wrapper';
-
-    // Restore collapsed state
-    var isCollapsed = localStorage.getItem('projectGroup_' + source) === 'true';
-    if (isCollapsed) {
-      wrapper.classList.add('collapsed');
-    }
-
-    var header = document.createElement('div');
-    header.className = 'project-group-header ' + source;
-    header.innerHTML = '<span class="project-group-dot"></span>' + escapeHtml(label) +
-      '<span class="project-group-count">' + projects.length + '</span>' +
-      '<span class="project-group-chevron">&#9660;</span>';
-    
-    header.addEventListener('click', function() {
-      wrapper.classList.toggle('collapsed');
-      localStorage.setItem('projectGroup_' + source, wrapper.classList.contains('collapsed'));
-    });
-    wrapper.appendChild(header);
-
-    var itemsContainer = document.createElement('div');
-    itemsContainer.className = 'project-group-items';
+  function buildPathTree(projects) {
+    var root = { children: [], isDir: true };
 
     for (var i = 0; i < projects.length; i++) {
       var proj = projects[i];
-      var item = document.createElement('div');
-      item.className = 'project-item';
-      if (proj.id === state.currentProjectId) {
-        item.classList.add('active');
-      }
+      var fullPath = proj.name || '';
+      var parts = splitPath(fullPath);
 
-      item.innerHTML =
-        '<span class="project-name">' + escapeHtml(proj.shortName || proj.name) + '</span>' +
-        '<span class="badge">' + escapeHtml(String(proj.sessionCount)) + '</span>';
-      item.title = proj.name;
-      item.dataset.id = proj.id;
-      (function (pid) {
-        item.addEventListener('click', function () { selectProject(pid); });
-      })(proj.id);
-      itemsContainer.appendChild(item);
+      var current = root;
+      var accumulated = '';
+      for (var j = 0; j < parts.length; j++) {
+        var part = parts[j];
+        accumulated = accumulated ? accumulated + '/' + part : part;
+        var isLeaf = (j === parts.length - 1);
+
+        // Find or create child directory
+        var child = null;
+        for (var k = 0; k < current.children.length; k++) {
+          if (current.children[k].name === part) {
+            child = current.children[k];
+            break;
+          }
+        }
+
+        if (!child) {
+          if (isLeaf) {
+            // Leaf = project node
+            child = { name: part, path: accumulated, isDir: false, project: proj, children: [] };
+          } else {
+            // Directory node
+            child = { name: part, path: accumulated, isDir: true, children: [] };
+          }
+          current.children.push(child);
+        } else if (isLeaf && child.isDir) {
+          // Existing directory that is also a project (edge case)
+          child.project = proj;
+          child.isDir = false;
+        }
+
+        current = child;
+      }
     }
 
-    wrapper.appendChild(itemsContainer);
+    // Sort: directories first, then by name
+    sortTree(root);
+    return root;
+  }
+
+  function splitPath(fullPath) {
+    // Handle WSL paths: //wsl.localhost/Ubuntu-22.04/...
+    if (fullPath.startsWith('//')) {
+      var rest = fullPath.substring(2); // remove leading //
+      var parts = rest.split('/').filter(Boolean);
+      // First part is 'wsl.localhost', combine with //
+      return ['//' + parts[0]].concat(parts.slice(1));
+    }
+    // Handle Windows paths: D:\Documents\... or D:/Documents/...
+    return fullPath.replace(/\\/g, '/').split('/').filter(Boolean);
+  }
+
+  function sortTree(node) {
+    if (!node.children || node.children.length === 0) return;
+    node.children.sort(function(a, b) {
+      // Directories first
+      if (a.isDir && !b.isDir) return -1;
+      if (!a.isDir && b.isDir) return 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (var i = 0; i < node.children.length; i++) {
+      sortTree(node.children[i]);
+    }
+  }
+
+  function renderTreeNode(container, node, depth) {
+    var children = node.children || [];
+    for (var i = 0; i < children.length; i++) {
+      var child = children[i];
+      if (child.isDir) {
+        renderDirectoryNode(container, child, depth);
+      } else {
+        renderProjectNode(container, child, depth);
+      }
+    }
+  }
+
+  function renderDirectoryNode(container, node, depth) {
+    var wrapper = document.createElement('div');
+    wrapper.className = 'tree-dir-wrapper';
+
+    // Restore collapsed state
+    var storageKey = 'treeDir_' + node.path;
+    var isCollapsed = localStorage.getItem(storageKey) === 'true';
+
+    var header = document.createElement('div');
+    header.className = 'tree-dir-header';
+    header.style.paddingLeft = (8 + depth * 16) + 'px';
+    header.innerHTML =
+      '<span class="tree-arrow' + (isCollapsed ? ' collapsed' : '') + '">&#9660;</span>' +
+      '<span class="tree-icon">&#128193;</span>' +
+      '<span class="tree-dir-name">' + escapeHtml(node.name) + '</span>';
+
+    header.addEventListener('click', function() {
+      isCollapsed = !isCollapsed;
+      wrapper.classList.toggle('collapsed', isCollapsed);
+      header.querySelector('.tree-arrow').classList.toggle('collapsed', isCollapsed);
+      localStorage.setItem(storageKey, isCollapsed);
+    });
+
+    wrapper.appendChild(header);
+
+    var childrenContainer = document.createElement('div');
+    childrenContainer.className = 'tree-dir-children';
+    if (isCollapsed) {
+      wrapper.classList.add('collapsed');
+    }
+    renderTreeNode(childrenContainer, node, depth + 1);
+    wrapper.appendChild(childrenContainer);
+
     container.appendChild(wrapper);
+  }
+
+  function renderProjectNode(container, node, depth) {
+    var proj = node.project;
+    if (!proj) return;
+
+    var item = document.createElement('div');
+    item.className = 'tree-project';
+    if (proj.id === state.currentProjectId) {
+      item.classList.add('active');
+    }
+    item.style.paddingLeft = (8 + depth * 16) + 'px';
+
+    // Source dot color
+    var sourceClass = proj.source || 'claude';
+
+    item.innerHTML =
+      '<span class="tree-source-dot ' + escapeHtml(sourceClass) + '"></span>' +
+      '<span class="tree-project-name">' + escapeHtml(node.name) + '</span>' +
+      '<span class="badge">' + escapeHtml(String(proj.sessionCount)) + '</span>';
+    item.title = proj.name;
+    item.dataset.id = proj.id;
+
+    (function(pid) {
+      item.addEventListener('click', function() { selectProject(pid); });
+    })(proj.id);
+
+    container.appendChild(item);
   }
 
   // =========================================================================
