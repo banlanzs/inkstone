@@ -2,7 +2,7 @@
 
 ## 概述
 
-CLI History Hub 不使用数据库，直接读写文件系统。数据由三层组成：JSONL 会话文件（Claude Code 和 Codex CLI 原生生成）、sidecar 元数据文件（本项目自建）、内存缓存。支持双数据源：Claude Code (`~/.claude/projects/`) 和 OpenAI Codex CLI (`~/.codex/sessions/`)。
+CLI History Hub 不使用数据库，直接读写文件系统。数据由三层组成：JSONL 会话文件（Claude Code 和 Codex CLI 原生生成）、sidecar 元数据文件（本项目自建）、内存缓存。支持多数据源：Claude Code (`~/.claude/projects/`)、OpenAI Codex CLI (`~/.codex/sessions/`)、OpenCode CLI (SQLite)、以及 WSL 发行版中的 Claude Code 会话。
 
 ## 关联功能
 
@@ -38,6 +38,23 @@ CLI History Hub 不使用数据库，直接读写文件系统。数据由三层�
     <year>/<month>/<day>/
       rollout-<timestamp>-<uuid>.jsonl
 ```
+
+### WSL 数据源
+
+当用户在 WSL（Windows Subsystem for Linux）内部运行 Claude Code 时，会话存储在 WSL 发行版的文件系统中，而非 Windows 主目录。服务器会自动扫描所有 WSL 发行版中的 Claude 会话目录。
+
+**WSL 目录结构：**
+```
+//wsl.localhost/{distro}/home/{user}/.claude/projects/
+  -home-banlan-myproject/              # 项目目录（Linux 路径转换为目录名）
+    abc123-def456.jsonl
+```
+
+**路径规范化：**
+WSL 会话中的项目路径（如 `/home/banlan/db2023/rmdb`）会被规范化为 Windows WSL 路径格式（如 `//wsl.localhost/Ubuntu-22.04/home/banlan/db2023/rmdb`），以便与从 Windows 侧创建的会话合并显示。
+
+**自动检测：**
+服务器通过 `wsl.exe -l -q` 命令检测可用的 WSL 发行版，然后扫描每个发行版的 `/home/*/.claude/projects/` 目录。
 
 ### JSONL 会话文件
 
@@ -77,7 +94,7 @@ CLI History Hub 不使用数据库，直接读写文件系统。数据由三层�
 - `created` / `modified` - 所有行中最早和最晚的 timestamp
 - `gitBranch` - 第一个出现的 `gitBranch` 字段
 - `projectPath` - 第一个出现的 `cwd` 字段
-- `messageCount` - 用户消息 + 助手消息的总数
+- `messageCount` - 用户消息 + 助手消息的合并 turn 数（连续 assistant 消息计为 1 个 turn，与 `parseSessionMessages()` 行为一致）
 
 ### Codex CLI JSONL 文件
 
@@ -201,6 +218,9 @@ const XML_STRIP_TAGS = [
 | 后端 | server.js:217-277 | `parseSessionMessages()` |
 | 后端 | server.js:279-296 | `formatUserMessage()` |
 | 后端 | server.js:298-328 | `formatAssistantMessage()` |
+| 后端 | server.js | `listWslProjectDirs()` — 扫描 WSL 发行版中的 Claude 项目目录 |
+| 后端 | server.js | `normalizeWslProjectPath()` — WSL Linux 路径转 Windows WSL 路径 |
+| 后端 | server.js | `findSessionFile()` — 跨目录查找会话文件（支持合并项目） |
 
 ## 修改指南
 

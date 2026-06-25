@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { spawn, exec } = require('child_process');
+const { spawn, exec, execSync } = require('child_process');
 
 const app = express();
 const PORT = 3456;
@@ -119,6 +119,7 @@ function extractSessionMeta(filePath, sessionId, projectDir) {
     let gitBranch = null;
     let projectPath = null;
     let messageCount = 0;
+    let lastMsgType = null; // track previous message type for merging consecutive assistant turns
 
     for (const line of lines) {
       if (!line.trim()) continue;
@@ -157,10 +158,16 @@ function extractSessionMeta(filePath, sessionId, projectDir) {
         }
       }
 
-      // Count user and assistant messages
-      if ((obj.type === 'user' && obj.message && !obj.isMeta) ||
-          (obj.type === 'assistant' && obj.message)) {
+      // Count user and assistant messages (merging consecutive assistant turns
+      // to match parseSessionMessages() behavior)
+      if (obj.type === 'user' && obj.message && !obj.isMeta) {
         messageCount++;
+        lastMsgType = 'user';
+      } else if (obj.type === 'assistant' && obj.message) {
+        if (lastMsgType !== 'assistant') {
+          messageCount++;
+        }
+        lastMsgType = 'assistant';
       }
     }
 
@@ -392,6 +399,74 @@ function listProjectDirs() {
   } catch {
     return [];
   }
+}
+
+// ---------------------------------------------------------------------------
+// List Claude project directories from WSL distributions
+// ---------------------------------------------------------------------------
+function listWslProjectDirs() {
+  const results = [];
+
+  // List WSL distributions using wsl.exe
+  let distros = [];
+  try {
+    const output = execSync('wsl.exe -l -q', { encoding: 'utf-16le', timeout: 5000 });
+    distros = output.trim().split(/\r?\n/).map(d => d.trim()).filter(Boolean);
+  } catch { /* WSL not available */ }
+
+  for (const distro of distros) {
+    const wslBase = `//wsl.localhost/${distro}`;
+    const homeDir = path.join(wslBase, 'home');
+    try {
+      const users = fs.readdirSync(homeDir, { withFileTypes: true })
+        .filter(u => u.isDirectory());
+      for (const user of users) {
+        const projectsDir = path.join(homeDir, user.name, '.claude', 'projects');
+        try {
+          const entries = fs.readdirSync(projectsDir, { withFileTypes: true })
+            .filter(e => e.isDirectory() && !e.name.startsWith('.'));
+          for (const entry of entries) {
+            results.push({
+              dirName: entry.name,
+              dirPath: path.join(projectsDir, entry.name),
+              distroName: distro,
+            });
+          }
+        } catch { /* no .claude/projects/ for this user */ }
+      }
+    } catch { /* no /home/ for this distro */ }
+  }
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// Normalize WSL Linux project path to Windows WSL path format
+// e.g. /home/banlan/db2023/rmdb -> //wsl.localhost/Ubuntu-22.04/home/banlan/db2023/rmdb
+// ---------------------------------------------------------------------------
+function normalizeWslProjectPath(linuxPath, distroName) {
+  if (linuxPath && linuxPath.startsWith('/') && distroName) {
+    return '//wsl.localhost/' + distroName + linuxPath;
+  }
+  return linuxPath;
+}
+
+// ---------------------------------------------------------------------------
+// Find session file across merged project directories
+// ---------------------------------------------------------------------------
+function findSessionFile(pid, sid) {
+  // Check main directory first
+  const mainDir = path.join(PROJECTS_DIR, pid);
+  const mainFile = path.join(mainDir, `${sid}.jsonl`);
+  if (fs.existsSync(mainFile)) return { dir: mainDir, file: mainFile };
+
+  // Check merged directories
+  const mergedDirs = mergedProjectIds.get(pid) || [];
+  for (const dir of mergedDirs) {
+    const file = path.join(dir, `${sid}.jsonl`);
+    if (fs.existsSync(file)) return { dir, file };
+  }
+
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,11 +1271,14 @@ const mergedProjectIds = new Map(); // 主ID -> [所有ID]
 // ---------------------------------------------------------------------------
 function getMergedProjects() {
   const projectDirs = listProjectDirs();
+  const wslProjectDirs = listWslProjectDirs();
   const projects = [];
   mergedProjectIds.clear();
 
   // Claude 项目（按路径合并）
   const claudeMap = new Map();
+
+  // Windows Claude 项目
   for (const { dirName, dirPath } of projectDirs) {
     const sessions = scanProjectSessions(dirPath);
     const sessionCount = sessions.length;
@@ -1211,11 +1289,11 @@ function getMergedProjects() {
 
     if (claudeMap.has(displayPath)) {
       claudeMap.get(displayPath).sessionCount += sessionCount;
-      claudeMap.get(displayPath).ids.push(dirName);
+      claudeMap.get(displayPath).dirPaths.push(dirPath);
     } else {
       claudeMap.set(displayPath, {
         id: dirName,
-        ids: [dirName],
+        dirPaths: [dirPath],
         name: displayPath,
         shortName: displayPath,
         sessionCount,
@@ -1223,11 +1301,37 @@ function getMergedProjects() {
       });
     }
   }
+
+  // WSL Claude 项目（规范化路径后与 Windows 项目合并）
+  for (const { dirName, dirPath, distroName } of wslProjectDirs) {
+    const sessions = scanProjectSessions(dirPath);
+    const sessionCount = sessions.length;
+    if (sessionCount === 0) continue;
+
+    const projectPath = getProjectPath(dirPath);
+    // 将 Linux 路径规范化为 Windows WSL 路径，以便与 Windows 会话合并
+    const normalizedPath = projectPath ? normalizeWslProjectPath(projectPath, distroName) : null;
+    const displayPath = normalizePath(normalizedPath || dirName.replace(/^-/, '/').replace(/-/g, '/'));
+
+    if (claudeMap.has(displayPath)) {
+      claudeMap.get(displayPath).sessionCount += sessionCount;
+      claudeMap.get(displayPath).dirPaths.push(dirPath);
+    } else {
+      claudeMap.set(displayPath, {
+        id: dirName,
+        dirPaths: [dirPath],
+        name: displayPath,
+        shortName: displayPath,
+        sessionCount,
+        source: 'claude',
+      });
+    }
+  }
+
   for (const [key, proj] of claudeMap) {
     projects.push(proj);
-    if (proj.ids.length > 1) {
-      mergedProjectIds.set(proj.id, proj.ids);
-    }
+    // 存储完整路径用于跨目录查找会话文件
+    mergedProjectIds.set(proj.id, proj.dirPaths);
   }
 
   // Codex 项目（按路径合并）
@@ -1356,10 +1460,19 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
       return res.json(sessions);
     }
 
-    // Claude projects
-    const projectDir = path.join(PROJECTS_DIR, pid);
-    if (!fs.existsSync(projectDir)) return res.json([]);
-    const sessions = scanProjectSessions(projectDir);
+    // Claude projects — scan main directory + all merged directories (including WSL)
+    const allDirs = [path.join(PROJECTS_DIR, pid)];
+    const mergedDirs = mergedProjectIds.get(pid) || [];
+    for (const dir of mergedDirs) {
+      if (!allDirs.includes(dir)) allDirs.push(dir);
+    }
+    const sessions = [];
+    for (const dir of allDirs) {
+      if (fs.existsSync(dir)) {
+        sessions.push(...scanProjectSessions(dir));
+      }
+    }
+    sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
     res.json(sessions);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1415,17 +1528,16 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
       });
     }
 
-    // Claude sessions
-    const projectDir = path.join(PROJECTS_DIR, pid);
-    const jsonlPath = path.join(projectDir, `${sid}.jsonl`);
-    if (!fs.existsSync(jsonlPath)) {
+    // Claude sessions — find file in main directory or merged directories (including WSL)
+    const sessionFile = findSessionFile(pid, sid);
+    if (!sessionFile) {
       return res.status(404).json({ error: 'Session not found' });
     }
 
-    const { messages, customNameFromJsonl } = parseSessionMessages(jsonlPath);
+    const { messages, customNameFromJsonl } = parseSessionMessages(sessionFile.file);
 
     // Sidecar meta
-    const sidecar = readSidecarMeta(projectDir, req.params.sid);
+    const sidecar = readSidecarMeta(sessionFile.dir, req.params.sid);
     const customName = sidecar.customName || customNameFromJsonl || null;
     const tags = sidecar.tags || [];
     const isFavorite = sidecar.isFavorite || false;
@@ -1513,13 +1625,12 @@ app.put('/api/projects/:pid/sessions/:sid/meta', (req, res) => {
       sidecarDir = CODEX_SESSIONS_DIR;
       cacheKey = 'codex:' + codexFile;
     } else {
-      const projectDir = path.join(PROJECTS_DIR, pid);
-      const jsonlPath = path.join(projectDir, `${sid}.jsonl`);
-      if (!fs.existsSync(jsonlPath)) {
+      const sessionFile = findSessionFile(pid, sid);
+      if (!sessionFile) {
         return res.status(404).json({ error: 'Session not found' });
       }
-      sidecarDir = projectDir;
-      cacheKey = jsonlPath;
+      sidecarDir = sessionFile.dir;
+      cacheKey = sessionFile.file;
     }
 
     const { customName, tags, isFavorite, isDeleted } = req.body;
@@ -2404,12 +2515,13 @@ app.post('/api/open-terminal', (req, res) => {
       projectPath = op.projectPath;
       command = `opencode -s ${sessionId}`;
     } else {
-      // Claude 项目：通过 getProjectPath 获取实际项目路径
-      const dirPath = path.join(PROJECTS_DIR, projectId);
+      // Claude 项目：查找会话文件所在的目录（支持合并项目和 WSL）
+      const sessionFile = findSessionFile(projectId, sessionId);
+      const dirPath = sessionFile ? sessionFile.dir : path.join(PROJECTS_DIR, projectId);
       console.log('[open-terminal] Claude project dirPath:', dirPath);
       projectPath = getProjectPath(dirPath);
       console.log('[open-terminal] getProjectPath result:', projectPath);
-      
+
       // 如果从 JSONL 文件中无法获取 cwd，则从目录名推断
       if (!projectPath) {
         // 目录名格式: D--Documents-Intellij-Project-CS-course-selection-system
@@ -2424,7 +2536,7 @@ app.post('/api/open-terminal', (req, res) => {
         projectPath = inferred;
         console.log('[open-terminal] Inferred path:', projectPath);
       }
-      
+
       if (!projectPath) {
         return res.status(404).json({ error: 'Project path not found' });
       }
