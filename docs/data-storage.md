@@ -54,7 +54,10 @@ CLI History Hub 不使用数据库，直接读写文件系统。数据由三层�
 WSL 会话中的项目路径（如 `/home/banlan/db2023/rmdb`）会被规范化为 Windows WSL 路径格式（如 `//wsl.localhost/Ubuntu-22.04/home/banlan/db2023/rmdb`），以便与从 Windows 侧创建的会话合并显示。
 
 **自动检测：**
-服务器通过 `wsl.exe -l -q` 命令检测可用的 WSL 发行版，然后扫描每个发行版的 `/home/*/.claude/projects/` 目录。
+服务器通过 `wsl.exe -l -q` 命令检测可用的 WSL 发行版（输出为 UTF-16LE，需剔除散落的 NUL 字符再按行拆分），然后扫描每个发行版的 `/home/*/.claude/projects/` 目录。发行版列表有 30 秒 TTL 缓存（`WSL_CACHE_TTL`），避免每次 `/api/projects` 都同步 spawn `wsl.exe`。
+
+**会话恢复：**
+WSL 会话的 cwd 是发行版内的 Linux 路径，无法用 Windows 的 `cmd /k cd /d` 进入。`POST /api/open-terminal` 通过 `getWslDistroFromDir()` 识别 WSL 项目（目录路径以 `//wsl.localhost/{distro}/` 开头），改用 `wsl.exe -d {distro} --cd "{linuxCwd}" -- claude --resume {sid}` 在发行版内恢复会话。
 
 ### JSONL 会话文件
 
@@ -218,9 +221,11 @@ const XML_STRIP_TAGS = [
 | 后端 | server.js:217-277 | `parseSessionMessages()` |
 | 后端 | server.js:279-296 | `formatUserMessage()` |
 | 后端 | server.js:298-328 | `formatAssistantMessage()` |
-| 后端 | server.js | `listWslProjectDirs()` — 扫描 WSL 发行版中的 Claude 项目目录 |
+| 后端 | server.js | `listWslProjectDirs()` — 扫描 WSL 发行版中的 Claude 项目目录（30s TTL 缓存） |
 | 后端 | server.js | `normalizeWslProjectPath()` — WSL Linux 路径转 Windows WSL 路径 |
-| 后端 | server.js | `findSessionFile()` — 跨目录查找会话文件（支持合并项目） |
+| 后端 | server.js | `getWslDistroFromDir()` — 从目录路径提取 WSL 发行版名（非 WSL 返回 null） |
+| 后端 | server.js | `findSessionFile()` — 跨目录查找会话文件（支持合并项目）；命中前调用 `ensureMergedProjects()` |
+| 后端 | server.js | `ensureMergedProjects()` — 惰性构建 `mergedProjectIds`，避免深链接/重启时的请求顺序耦合 |
 
 ## 修改指南
 

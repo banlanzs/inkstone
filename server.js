@@ -402,16 +402,27 @@ function listProjectDirs() {
 }
 
 // ---------------------------------------------------------------------------
-// List Claude project directories from WSL distributions
+// List Claude project directories from WSL distributions (30s TTL cache)
 // ---------------------------------------------------------------------------
+let wslProjectDirsCache = null;
+let wslProjectDirsCacheTime = 0;
+const WSL_CACHE_TTL = 30000; // 30 seconds
+
 function listWslProjectDirs() {
+  const now = Date.now();
+  if (wslProjectDirsCache && now - wslProjectDirsCacheTime < WSL_CACHE_TTL) {
+    return wslProjectDirsCache;
+  }
+
   const results = [];
 
   // List WSL distributions using wsl.exe
   let distros = [];
   try {
     const output = execSync('wsl.exe -l -q', { encoding: 'utf-16le', timeout: 5000 });
-    distros = output.trim().split(/\r?\n/).map(d => d.trim()).filter(Boolean);
+    // wsl.exe 输出常带 BOM 和散落的 NUL 字符，需先剔除再按行拆分
+    const NUL = String.fromCharCode(0);
+    distros = output.split(NUL).join('').split(/\r?\n/).map(d => d.trim()).filter(Boolean);
   } catch { /* WSL not available */ }
 
   for (const distro of distros) {
@@ -436,7 +447,21 @@ function listWslProjectDirs() {
       }
     } catch { /* no /home/ for this distro */ }
   }
+
+  wslProjectDirsCache = results;
+  wslProjectDirsCacheTime = now;
   return results;
+}
+
+// ---------------------------------------------------------------------------
+// 从（已 join 的）项目目录路径中提取 WSL 发行版名，非 WSL 路径返回 null
+// e.g. \\wsl.localhost\Ubuntu-22.04\home\... -> "Ubuntu-22.04"
+// ---------------------------------------------------------------------------
+function getWslDistroFromDir(dirPath) {
+  if (!dirPath) return null;
+  const norm = dirPath.replace(/\\/g, '/');
+  const m = norm.match(/^\/\/wsl\.localhost\/([^/]+)\//);
+  return m ? m[1] : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -458,6 +483,9 @@ function findSessionFile(pid, sid) {
   const mainDir = path.join(PROJECTS_DIR, pid);
   const mainFile = path.join(mainDir, `${sid}.jsonl`);
   if (fs.existsSync(mainFile)) return { dir: mainDir, file: mainFile };
+
+  // 确保合并映射已构建：深链接/服务重启后可能先于 /api/projects 命中此路由
+  ensureMergedProjects();
 
   // Check merged directories
   const mergedDirs = mergedProjectIds.get(pid) || [];
@@ -1403,6 +1431,16 @@ function getMergedProjects() {
 }
 
 // ---------------------------------------------------------------------------
+// 确保 mergedProjectIds 已填充（getMergedProjects 会填充它）。
+// 用于 findSessionFile 等依赖该映射、但可能在 /api/projects 之前被调用的场景。
+// ---------------------------------------------------------------------------
+function ensureMergedProjects() {
+  if (mergedProjectIds.size === 0) {
+    try { getMergedProjects(); } catch { /* ignore */ }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 1. GET /api/projects
 // ---------------------------------------------------------------------------
 app.get('/api/projects', (req, res) => {
@@ -1420,6 +1458,9 @@ app.get('/api/projects', (req, res) => {
 app.get('/api/projects/:pid/sessions-full', (req, res) => {
   try {
     const pid = req.params.pid;
+
+    // 确保合并映射已构建（深链接/服务重启后可能先于 /api/projects 命中）
+    ensureMergedProjects();
 
     // Handle Codex projects
     if (isCodexProject(pid)) {
@@ -2444,12 +2485,19 @@ app.get('/api/prompts', (req, res) => {
 /**
  * 在系统终端中执行指定命令，跨平台支持 Windows / macOS / Linux。
  * 终端进程独立于 Node 服务运行（detached + unref）。
- * @param {string} projectPath - 项目目录绝对路径
+ * @param {string} projectPath - 项目目录绝对路径（WSL 场景为发行版内的 Linux 路径）
  * @param {string} command - 要在终端中执行的 CLI 命令
+ * @param {string} [wslDistro] - 若指定，则在该 WSL 发行版内执行命令
  */
-function openTerminalWithCommand(projectPath, command) {
+function openTerminalWithCommand(projectPath, command, wslDistro) {
   const platform = process.platform;
   if (platform === 'win32') {
+    if (wslDistro) {
+      // WSL：通过 wsl.exe 进入发行版，--cd 切到 Linux 工作目录后执行命令；cmd /k 保持窗口
+      const wslCmd = `wsl.exe -d ${wslDistro} --cd "${projectPath}" -- ${command}`;
+      exec(`start "CLI History Hub" cmd /k "${wslCmd}"`, { windowsHide: false });
+      return;
+    }
     // Windows：使用 start 命令打开新窗口并执行命令
     // 直接使用 start 命令，不需要嵌套 cmd.exe
     const cmd = `start "CLI History Hub" cmd /k "cd /d "${projectPath}" && ${command}"`;
@@ -2486,6 +2534,7 @@ app.post('/api/open-terminal', (req, res) => {
 
     let projectPath;
     let command;
+    let wslDistro = null;
 
     if (isCodexProject(projectId)) {
       // Codex 项目：从缓存中查找 projectPath 和会话文件
@@ -2519,8 +2568,22 @@ app.post('/api/open-terminal', (req, res) => {
       const sessionFile = findSessionFile(projectId, sessionId);
       const dirPath = sessionFile ? sessionFile.dir : path.join(PROJECTS_DIR, projectId);
       console.log('[open-terminal] Claude project dirPath:', dirPath);
+      wslDistro = getWslDistroFromDir(dirPath);
       projectPath = getProjectPath(dirPath);
-      console.log('[open-terminal] getProjectPath result:', projectPath);
+      console.log('[open-terminal] getProjectPath result:', projectPath, '| wslDistro:', wslDistro);
+
+      if (wslDistro) {
+        // WSL：projectPath 是发行版内的 Linux 路径（来自 JSONL 的 cwd）
+        // 无法从 cwd 取到时，从目录名推断 Linux 路径（如 -home-banlan-x -> /home/banlan/x）
+        if (!projectPath) {
+          projectPath = projectId.replace(/^-/, '/').replace(/-/g, '/');
+        }
+        command = `claude --resume ${sessionId}`;
+        // Linux 路径无法用 fs.existsSync 在 Windows 侧校验；会话文件已由 findSessionFile 确认存在
+        console.log('[open-terminal] WSL resume | distro:', wslDistro, '| cwd:', projectPath, '| command:', command);
+        openTerminalWithCommand(projectPath, command, wslDistro);
+        return res.json({ ok: true });
+      }
 
       // 如果从 JSONL 文件中无法获取 cwd，则从目录名推断
       if (!projectPath) {
