@@ -27,19 +27,19 @@
 
 ### 项目列表
 
-侧边栏展示所有包含会话的项目，按数据源分组（`🟣 CLAUDE CODE` / `🟢 CODEX CLI`），各组内按会话数量降序排列。
+侧边栏以**目录树**形式展示所有包含会话的项目，按项目路径（`proj.name`）逐段拆分构建成类似文件资源管理器的层级结构。
 
 **显示内容：**
-- 分组头：彩色圆点 + 数据源名称 + 项目计数 + 折叠箭头（chevron）
-- 项目短名称（路径最后两段，如 `username/myproject`）
-- 会话数量徽章
+- 目录节点：折叠箭头 + 文件夹图标 + 目录名
+- 项目（叶子）节点：数据源彩色圆点（`.tree-source-dot`，claude=紫 / codex=绿 / opencode=蓝） + 项目名 + 会话数量徽章
 - 当前选中项目高亮
+- **同一路径多数据源**：若同一项目路径下同时存在多个 CLI 的会话（如既用过 Claude Code 又用过 Codex），该叶子会渲染**多行**，每行一个数据源（各带自己的圆点、会话数和来源标签 `.tree-source-label`），分别可点击。`buildPathTree()` 的叶子节点用 `projects` 数组承载多个同路径项目，避免后插入的项目被丢弃
 
-**分组折叠/收起：**
-- 点击分组头可折叠/展开该组的项目列表
-- 折叠时 chevron 旋转 -90°，项目列表隐藏
-- 折叠状态通过 `localStorage` 持久化（key: `projectGroup_claude` / `projectGroup_codex`）
-- 涉及的代码：`app.js:renderProjectGroup()` 函数、`style.css` 的 `.project-group-wrapper.collapsed` 样式
+**目录折叠/收起：**
+- 点击目录节点头可折叠/展开其子节点
+- 折叠状态通过 `localStorage` 持久化（key: `treeDir_{path}`）
+- 涉及的代码：`app.js` 的 `buildPathTree()` / `renderTreeNode()` / `renderDirectoryNode()` / `renderProjectNode()`，`style.css` 的 `.tree-dir-wrapper.collapsed`、`.tree-source-dot` 样式
+- WSL 项目路径（`//wsl.localhost/{distro}/...`）在 `splitPath()` 中特殊处理，`//wsl.localhost` 作为首段
 
 **交互：**
 - 点击项目 → 加载会话列表 → URL 变为 `#/project/{pid}`
@@ -68,7 +68,8 @@
 **会话卡片包含：**
 - **标题**（智能标题逻辑，见下文）：`.session-title`，`font-weight: 600`，`font-size: 15px`，`margin-bottom: 12px`
 - **副标题**（firstPrompt 预览，仅当与标题不同时显示）：`.session-subtitle`，`color: var(--text-secondary)`，`font-size: 12px`，`opacity: 0.85`
-- **元信息行**：修改时间、消息数、git 分支（`.session-meta`，增加顶部间距）
+- **元信息行**：CLI 来源标签、修改时间、消息数、git 分支（`.session-meta`，增加顶部间距）
+- **CLI 来源标签**：`.session-source`，药丸样式带数据源彩色圆点，文案来自 `SOURCE_LABELS`（Claude Code / Codex / OpenCode / Gemini）。取值为当前所选项目的 `source`（同一项目下所有会话同源），在 `loadSessions()` 时存入 `state.currentProjectSource`
 - **Session ID**：`.session-id`，等宽字体显示后 8 位短哈希（如 `#217ab29f`），右对齐低透明度，hover 变亮，点击复制完整 session ID 到剪贴板（`stopPropagation` 不触发卡片跳转）
 - **标签列表**：`.session-tags`
 - **收藏星标**：`.session-star`（仅收藏的会话在标题左侧显示）

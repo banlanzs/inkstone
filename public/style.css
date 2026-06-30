@@ -299,6 +299,15 @@ body {
   flex: 1;
 }
 
+/* 同一路径下多数据源时，项目名后的来源区分标签 */
+.tree-source-label {
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.55;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
 /* === Views === */
 .view {
   display: none;
@@ -539,6 +548,47 @@ body {
   align-items: center;
   gap: 4px;
 }
+
+/* CLI 来源标签：小药丸 + 数据源彩色圆点 */
+.session-card .session-source {
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.session-card .session-source::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.session-card .session-source.claude {
+  color: #a371f7;
+  background: rgba(163, 113, 247, 0.12);
+}
+.session-card .session-source.claude::before { background: #a371f7; }
+
+.session-card .session-source.codex {
+  color: #7ee787;
+  background: rgba(126, 231, 135, 0.12);
+}
+.session-card .session-source.codex::before { background: #7ee787; }
+
+.session-card .session-source.opencode {
+  color: #58a6ff;
+  background: rgba(88, 166, 255, 0.12);
+}
+.session-card .session-source.opencode::before { background: #58a6ff; }
+
+.session-card .session-source.gemini {
+  color: #f0883e;
+  background: rgba(240, 136, 62, 0.12);
+}
+.session-card .session-source.gemini::before { background: #f0883e; }
 
 .session-card .session-id {
   margin-left: auto;

@@ -12,12 +12,21 @@
   // =========================================================================
   const state = {
     currentProjectId: null,
+    currentProjectSource: 'claude',
     currentSessionId: null,
     projects: [],
     sessions: [],
     filteredSessions: [],
     currentMessages: [],
     currentSessionMeta: {},
+  };
+
+  // 数据源 -> 会话卡片上展示的 CLI 标签文案
+  const SOURCE_LABELS = {
+    claude: 'Claude Code',
+    codex: 'Codex',
+    opencode: 'OpenCode',
+    gemini: 'Gemini',
   };
 
   // =========================================================================
@@ -286,17 +295,23 @@
 
         if (!child) {
           if (isLeaf) {
-            // Leaf = project node
-            child = { name: part, path: accumulated, isDir: false, project: proj, children: [] };
+            // Leaf = project node（同一路径可能有多个数据源的项目，用数组承载）
+            child = { name: part, path: accumulated, isDir: false, projects: [proj], children: [] };
           } else {
             // Directory node
             child = { name: part, path: accumulated, isDir: true, children: [] };
           }
           current.children.push(child);
-        } else if (isLeaf && child.isDir) {
-          // Existing directory that is also a project (edge case)
-          child.project = proj;
-          child.isDir = false;
+        } else if (isLeaf) {
+          // 已存在同名节点：可能是目录，也可能是已挂载项目的叶子
+          if (child.isDir) {
+            // 目录同时也是某项目（edge case）：转为项目叶子，保留子节点
+            child.isDir = false;
+            child.projects = [proj];
+          } else if (child.projects && !child.projects.some(function (p) { return p.id === proj.id; })) {
+            // 同一路径下的另一个数据源项目（如 Claude + Codex），追加而非丢弃
+            child.projects.push(proj);
+          }
         }
 
         current = child;
@@ -382,31 +397,41 @@
   }
 
   function renderProjectNode(container, node, depth) {
-    var proj = node.project;
-    if (!proj) return;
+    var projects = node.projects || (node.project ? [node.project] : []);
+    if (projects.length === 0) return;
 
-    var item = document.createElement('div');
-    item.className = 'tree-project';
-    if (proj.id === state.currentProjectId) {
-      item.classList.add('active');
+    // 同一路径下有多个数据源时，在项目名后附加来源标签以区分
+    var multiSource = projects.length > 1;
+
+    for (var i = 0; i < projects.length; i++) {
+      var proj = projects[i];
+      var item = document.createElement('div');
+      item.className = 'tree-project';
+      if (proj.id === state.currentProjectId) {
+        item.classList.add('active');
+      }
+      item.style.paddingLeft = (8 + depth * 16) + 'px';
+
+      var sourceClass = proj.source || 'claude';
+      var sourceLabel = SOURCE_LABELS[sourceClass] || sourceClass;
+      var nameHtml = escapeHtml(node.name);
+      if (multiSource) {
+        nameHtml += ' <span class="tree-source-label">' + escapeHtml(sourceLabel) + '</span>';
+      }
+
+      item.innerHTML =
+        '<span class="tree-source-dot ' + escapeHtml(sourceClass) + '"></span>' +
+        '<span class="tree-project-name">' + nameHtml + '</span>' +
+        '<span class="badge">' + escapeHtml(String(proj.sessionCount)) + '</span>';
+      item.title = multiSource ? (proj.name + ' (' + sourceLabel + ')') : proj.name;
+      item.dataset.id = proj.id;
+
+      (function (pid) {
+        item.addEventListener('click', function () { selectProject(pid); });
+      })(proj.id);
+
+      container.appendChild(item);
     }
-    item.style.paddingLeft = (8 + depth * 16) + 'px';
-
-    // Source dot color
-    var sourceClass = proj.source || 'claude';
-
-    item.innerHTML =
-      '<span class="tree-source-dot ' + escapeHtml(sourceClass) + '"></span>' +
-      '<span class="tree-project-name">' + escapeHtml(node.name) + '</span>' +
-      '<span class="badge">' + escapeHtml(String(proj.sessionCount)) + '</span>';
-    item.title = proj.name;
-    item.dataset.id = proj.id;
-
-    (function(pid) {
-      item.addEventListener('click', function() { selectProject(pid); });
-    })(proj.id);
-
-    container.appendChild(item);
   }
 
   // =========================================================================
@@ -440,6 +465,7 @@
       for (var i = 0; i < state.projects.length; i++) {
         if (state.projects[i].id === projectId) { project = state.projects[i]; break; }
       }
+      state.currentProjectSource = (project && project.source) || 'claude';
       if (dom.sessionListTitle) {
         dom.sessionListTitle.textContent = project ? (project.shortName || project.name) : projectId;
       }
@@ -685,8 +711,10 @@
       html += '<div class="session-subtitle">' + escapeHtml(truncatedSubtitle) + '</div>';
     }
 
-    // Meta row: date, message count, branch, session ID
+    // Meta row: source, date, message count, branch, session ID
     html += '<div class="session-meta">';
+    var src = state.currentProjectSource || 'claude';
+    html += '<span class="session-source ' + escapeHtml(src) + '">' + escapeHtml(SOURCE_LABELS[src] || src) + '</span>';
     html += '<span class="session-date">' + escapeHtml(formatTime(session.modified)) + '</span>';
     html += '<span class="session-msg-count">' + escapeHtml(String(session.messageCount || 0)) + ' messages</span>';
     if (session.gitBranch) {
