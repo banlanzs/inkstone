@@ -7,7 +7,7 @@ CLI History Hub 是一个本地 Web 应用，用于浏览和管理 Claude Code C
 ## 关联功能
 
 - [数据存储](data-storage.md) - 数据层的详细设计
-- [API 参考](api-reference.md) - 10 个后端 API 端点的完整文档
+- [API 参考](api-reference.md) - 后端 API 端点的完整文档（含 `/api/sessions`）
 - [浏览与导航](browse-and-navigate.md) - 前端核心交互流程
 - [对话详情](conversation-detail.md) - 消息渲染模块
 - [搜索](search.md) - 搜索模块
@@ -31,15 +31,15 @@ CLI History Hub 是一个本地 Web 应用，用于浏览和管理 Claude Code C
 
 ```
 claude-history-viewer/
-  server.js                   # 后端：Express 服务器 + 10 个 API + 数据解析逻辑
+  server.js                   # 后端：Express 服务器 + API 端点 + 数据解析逻辑
   package.json                # 项目配置，只有 express 一个依赖
   public/                     # 前端静态文件
-    index.html                # SPA 入口页面，6 个视图 + 6 个弹窗
+    index.html                # SPA 入口：topNav + 双栏布局（sessionPanel + detailPanel）+ 弹窗
     style.css                 # 全局样式
     favicon.svg               # 图标
-    app.js                    # 主应用：状态管理、视图切换、项目/会话列表
+    app.js                    # 主应用：loadAllSessions、openSession、showView、双栏交互
     modules/
-      router.js               # Hash 路由
+      router.js               # Hash 路由（含旧 #/project/ 向后兼容）
       chat-view.js             # 消息渲染 + 分页
       search.js                # 全局搜索弹窗
       stats.js                 # 统计面板 + 图表
@@ -102,7 +102,8 @@ server.js
   │   ├── extractCodexSessionMeta()# 提取 Codex 会话元数据
   │   └── parseCodexMessages()     # 解析 Codex 消息为内部格式
   │
-  ├── API 路由（10 个）
+  ├── API 路由
+  │   ├── GET  /api/sessions                    # 统一会话列表（双栏左侧）
   │   ├── GET  /api/projects
   │   ├── GET  /api/projects/:pid/sessions-full
   │   ├── GET  /api/projects/:pid/sessions/:sid
@@ -112,36 +113,41 @@ server.js
   │   ├── GET  /api/timeline
   │   ├── GET  /api/tags
   │   ├── GET  /api/prompts
-  │   └── POST /api/open-terminal
+  │   ├── POST /api/open-terminal
+  │   ├── GET  /api/resume-command
+  │   └── GET  /api/projects/:pid/export
   │
   └── 静态文件服务
       └── express.static('public/')
 ```
 
-**所有后端逻辑在一个文件中**（server.js，约 777 行），没有拆分模块。
+**所有后端逻辑在一个文件中**（server.js），没有拆分模块。
 
 ## 数据流
 
 ### 浏览会话列表
 
 ```
-用户点击项目 → App.selectProject()
-  → Router.navigate('#/project/{pid}')
-  → fetch GET /api/projects/{pid}/sessions-full
-    → scanProjectSessions()
-      → 检查缓存 → 命中返回 / 未命中则 extractSessionMeta()
-        → 读取 JSONL + readSidecarMeta()
-  → App.renderSessionList()（含时间分组、收藏置顶）
+页面加载 → App.init()
+  → loadAllSessions()
+    → fetch GET /api/sessions
+      → 聚合 Claude + Codex + OpenCode（含 WSL）
+      → 排序（收藏优先，lastActiveAt 降序）
+    → state.allSessions = sessions
+    → applyFilters() → renderSessionList()
+  → Router.init() → 解析 hash → handleRoute()
 ```
 
 ### 查看对话详情
 
 ```
-用户点击会话 → App.openSession()
-  → Router.navigate('#/project/{pid}/session/{sid}')
+用户点击左侧会话卡片 → App.openSession(session)
+  → state.selectedSession = session
+  → Router.navigate('#/session/{source}/{projectId}/{sessionId}')
   → fetch GET /api/projects/{pid}/sessions/{sid}
     → parseSessionMessages()（含消息合并）
     → readSidecarMeta()
+  → showView('chat')
   → ChatView.render()（渲染消息 + thinking/tool 折叠）
 ```
 
@@ -164,19 +170,35 @@ server.js
     → readSidecarMeta() → 合并更新字段 → writeSidecarMeta()
     → sessionCache.delete()（失效缓存）
   → 更新前端 App.state
-  → App.loadSessions()（刷新列表）
+  → App.loadAllSessions()（刷新统一会话列表）
 ```
 
 ## 前端视图结构
 
-`index.html` 中有 6 个视图（同时只显示一个）和 6 个弹窗：
+`index.html` 采用**顶部导航 + 双栏 Master-Detail** 布局：
 
-**视图：**
+**顶部导航 `#topNav`：**
+| 元素 | ID | 说明 |
+|------|----|------|
+| 品牌/首页 | `#homeBtn` | 返回欢迎页 |
+| 全局搜索 | `#globalSearchBtn` | 打开搜索弹窗 |
+| Prompts | `#promptsBtn` | 进入 Prompt Library |
+| Stats | `#statsBtn` | 进入统计面板 |
+| Timeline | `#timelineBtn` | 进入时间线 |
+| 主题切换 | `#themeToggleBtn` | 暗色/浅色切换 |
+
+**双栏 `#mainContainer`：**
+| 区域 | ID | 说明 |
+|------|----|------|
+| 左侧会话面板 | `#sessionPanel` | 统一会话列表 + 搜索 + 源筛选 |
+| 分隔条 | `#splitter` | 可拖拽调整左侧宽度 |
+| 右侧详情面板 | `#detailPanel` | 内嵌多个 `.detail-view` |
+
+**右侧详情面板中的视图（`.detail-view`，同时只显示一个）：**
 | ID | 对应 | 显示条件 |
 |----|------|---------|
 | `welcomeView` | 欢迎页 | 初始状态 / 路由 `#/` |
-| `sessionListView` | 会话列表 | 路由 `#/project/{pid}` |
-| `chatView` | 对话详情 | 路由 `#/project/{pid}/session/{sid}` |
+| `chatView` | 对话详情 | 路由 `#/session/{source}/{projectId}/{sessionId}` |
 | `statsView` | 统计面板 | 路由 `#/stats` |
 | `timelineView` | 时间线热力图 | 路由 `#/timeline` |
 | `promptsView` | Prompt Library | 路由 `#/prompts` |
@@ -187,7 +209,7 @@ server.js
 | `renameModal` | 重命名会话 | 详情页的编辑按钮 |
 | `tagModal` | 管理标签 | 详情页的标签按钮 |
 | `exportModal` | 导出对话 | 详情页的导出按钮 |
-| `searchModal` | 全局搜索 | 侧边栏搜索按钮 / Cmd+K |
+| `searchModal` | 全局搜索 | 顶栏搜索按钮 / Ctrl+K |
 | `diffModal` | 文件变更 Diff | 详情页的 Files 按钮 |
 | `deleteModal` | 删除会话确认 | 详情页的删除按钮 |
 
@@ -195,10 +217,10 @@ server.js
 
 | 位置 | 文件 | 说明 |
 |------|------|------|
-| 后端 | server.js | 全部后端逻辑（777 行） |
-| 前端入口 | public/index.html | HTML 结构 + 模块加载顺序 |
-| 前端主应用 | public/app.js | 状态管理 + 视图切换 + 事件绑定 |
-| 前端路由 | public/modules/router.js | Hash 路由解析和导航 |
+| 后端 | server.js | 全部后端逻辑 |
+| 前端入口 | public/index.html | 顶部导航 + 双栏布局 + 模块加载顺序 |
+| 前端主应用 | public/app.js | `loadAllSessions`、`applyFilters`、`openSession`、`showView`、双栏交互 |
+| 前端路由 | public/modules/router.js | Hash 路由解析和导航（含旧 `#/project/` 向后兼容） |
 | 前端消息渲染 | public/modules/chat-view.js | 消息 turn 渲染 + 分页 |
 | 前端搜索 | public/modules/search.js | 搜索弹窗 + 结果渲染 |
 | 前端统计 | public/modules/stats.js | 统计面板 + Canvas 图表 |
@@ -232,7 +254,7 @@ server.js
 ### 实现方式
 
 - **CSS 变量方案**：`:root` 定义暗色主题变量（默认），`[data-theme="light"]` 覆盖所有 CSS 变量为浅色值（GitHub Light 风格）
-- **切换按钮**：位于 `.sidebar-header` 右上角，暗色模式显示太阳图标（☀），浅色模式显示月亮图标（☾）
+- **切换按钮**：位于 `#topNav` 右侧 `.nav-actions` 中，暗色模式显示太阳图标（☀），浅色模式显示月亮图标（☾）
 - **持久化**：`localStorage.setItem('theme', 'light'|'dark')` 保存用户选择，页面加载时读取并应用
 - **默认主题**：暗色（dark）
 
@@ -241,7 +263,7 @@ server.js
 | 文件 | 说明 |
 |------|------|
 | `public/style.css` | `[data-theme="light"]` 变量块 + 硬编码颜色覆盖 + `.btn-theme-toggle` 样式 |
-| `public/index.html` | `#themeToggleBtn` 按钮（在 `.sidebar-header` 中） |
+| `public/index.html` | `#themeToggleBtn` 按钮（在 `#topNav` 中） |
 | `public/app.js` | `initTheme()` / `applyTheme()` / `toggleTheme()` 函数，暴露为 `window.App.toggleTheme` |
 
 ### 已知限制

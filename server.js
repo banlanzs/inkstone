@@ -1453,6 +1453,124 @@ app.get('/api/projects', (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// 1b. GET /api/sessions — Unified session listing across all data sources
+// ---------------------------------------------------------------------------
+app.get('/api/sessions', (req, res) => {
+  try {
+    const sourceFilter = req.query.source; // optional: 'claude' | 'codex' | 'opencode'
+    const allSessions = [];
+
+    // --- Claude sessions ---
+    if (!sourceFilter || sourceFilter === 'claude') {
+      const projectDirs = listProjectDirs();
+      for (const { dirName, dirPath } of projectDirs) {
+        for (const meta of scanProjectSessions(dirPath)) {
+          allSessions.push({
+            sessionId: meta.sessionId,
+            title: meta.displayName,
+            projectId: dirName,
+            projectDir: meta.projectPath || null,
+            source: 'claude',
+            createdAt: meta.created,
+            lastActiveAt: meta.modified,
+            messageCount: meta.messageCount,
+            tags: meta.tags,
+            isFavorite: meta.isFavorite,
+            resumeCommand: `claude --resume ${meta.sessionId}`,
+            sourcePath: path.join(dirPath, meta.sessionId + '.jsonl'),
+          });
+        }
+      }
+      // WSL Claude sessions
+      const wslDirs = listWslProjectDirs();
+      for (const { dirName, dirPath } of wslDirs) {
+        for (const meta of scanProjectSessions(dirPath)) {
+          const distro = getWslDistroFromDir(dirPath);
+          allSessions.push({
+            sessionId: meta.sessionId,
+            title: meta.displayName,
+            projectId: dirName,
+            projectDir: meta.projectPath || null,
+            source: 'claude',
+            createdAt: meta.created,
+            lastActiveAt: meta.modified,
+            messageCount: meta.messageCount,
+            tags: meta.tags,
+            isFavorite: meta.isFavorite,
+            resumeCommand: `claude --resume ${meta.sessionId}`,
+            sourcePath: path.join(dirPath, meta.sessionId + '.jsonl'),
+            wslDistro: distro || undefined,
+          });
+        }
+      }
+    }
+
+    // --- Codex sessions ---
+    if (!sourceFilter || sourceFilter === 'codex') {
+      const codexProjects = getCodexProjects();
+      for (const cp of codexProjects) {
+        for (const sess of cp.sessions) {
+          const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName);
+          if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
+          allSessions.push({
+            sessionId: meta.sessionId,
+            title: meta.displayName,
+            projectId: cp.projectId,
+            projectDir: cp.projectPath || null,
+            source: 'codex',
+            createdAt: meta.created,
+            lastActiveAt: meta.modified,
+            messageCount: meta.messageCount,
+            tags: meta.tags,
+            isFavorite: meta.isFavorite,
+            resumeCommand: `codex resume ${meta.sessionId}`,
+            sourcePath: sess.filePath,
+          });
+        }
+      }
+    }
+
+    // --- OpenCode sessions ---
+    if (!sourceFilter || sourceFilter === 'opencode') {
+      const opencodeProjects = getOpenCodeProjects();
+      for (const op of opencodeProjects) {
+        for (const sess of op.sessions) {
+          const meta = extractOpenCodeSessionMeta(op.projectId, sess);
+          if (!meta || meta.isDeleted) continue;
+          allSessions.push({
+            sessionId: meta.sessionId,
+            title: meta.displayName,
+            projectId: op.projectId,
+            projectDir: op.projectPath || null,
+            source: 'opencode',
+            createdAt: meta.created,
+            lastActiveAt: meta.modified,
+            messageCount: meta.messageCount,
+            tags: meta.tags,
+            isFavorite: meta.isFavorite,
+            resumeCommand: `opencode -s ${meta.sessionId}`,
+            sourcePath: null, // OpenCode uses SQLite, no file path
+          });
+        }
+      }
+    }
+
+    // Sort: favorites first, then by lastActiveAt descending
+    allSessions.sort((a, b) => {
+      if (a.isFavorite !== b.isFavorite) return a.isFavorite ? -1 : 1;
+      const aTs = a.lastActiveAt || a.createdAt || '';
+      const bTs = b.lastActiveAt || b.createdAt || '';
+      return bTs.localeCompare(aTs);
+    });
+
+    res.json(allSessions);
+  } catch (err) {
+    console.error('[api/sessions] Error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 2. GET /api/projects/:pid/sessions-full
 // ---------------------------------------------------------------------------
 app.get('/api/projects/:pid/sessions-full', (req, res) => {
@@ -1626,6 +1744,87 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
       page: 1,
       pageSize: totalMessages,
       totalPages: 1,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4b. POST /api/sessions/batch-meta — batch soft-delete / meta update
+// ---------------------------------------------------------------------------
+app.post('/api/sessions/batch-meta', (req, res) => {
+  try {
+    const items = Array.isArray(req.body && req.body.items) ? req.body.items : [];
+    const patch = (req.body && req.body.patch) || {};
+    if (items.length === 0) {
+      return res.status(400).json({ error: 'items array is required' });
+    }
+    if (items.length > 200) {
+      return res.status(400).json({ error: 'Too many items (max 200)' });
+    }
+
+    const results = [];
+    for (const item of items) {
+      const pid = item && item.projectId;
+      const sid = item && item.sessionId;
+      if (!pid || !sid || !/^[a-zA-Z0-9\-_.]+$/.test(String(sid))) {
+        results.push({ projectId: pid, sessionId: sid, success: false, error: 'Invalid item' });
+        continue;
+      }
+      try {
+        let existing;
+        if (isOpenCodeProject(pid)) {
+          existing = readOpenCodeSidecarMeta(sid);
+          if (patch.customName !== undefined) existing.customName = patch.customName;
+          if (patch.tags !== undefined) existing.tags = patch.tags;
+          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
+          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
+          existing.updatedAt = new Date().toISOString();
+          writeOpenCodeSidecarMeta(sid, existing);
+        } else if (isCodexProject(pid)) {
+          existing = readSidecarMeta(CODEX_SESSIONS_DIR, sid);
+          if (patch.customName !== undefined) existing.customName = patch.customName;
+          if (patch.tags !== undefined) existing.tags = patch.tags;
+          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
+          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
+          existing.updatedAt = new Date().toISOString();
+          writeSidecarMeta(CODEX_SESSIONS_DIR, sid, existing);
+          // Invalidate codex cache entries for this session
+          for (const [key] of sessionCache) {
+            if (String(key).includes(sid)) sessionCache.delete(key);
+          }
+        } else {
+          // Claude — find sidecar dir via session file or project dir
+          const sessionFile = findSessionFile(pid, sid);
+          let dir;
+          if (sessionFile && typeof sessionFile === 'object') {
+            dir = sessionFile.dir || path.dirname(sessionFile.file || '');
+          } else if (typeof sessionFile === 'string') {
+            dir = path.dirname(sessionFile);
+          } else {
+            dir = path.join(PROJECTS_DIR, pid);
+          }
+          existing = readSidecarMeta(dir, sid);
+          if (patch.customName !== undefined) existing.customName = patch.customName;
+          if (patch.tags !== undefined) existing.tags = patch.tags;
+          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
+          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
+          existing.updatedAt = new Date().toISOString();
+          writeSidecarMeta(dir, sid, existing);
+          const cacheKey = path.join(dir, sid + '.jsonl');
+          sessionCache.delete(cacheKey);
+        }
+        results.push({ projectId: pid, sessionId: sid, success: true });
+      } catch (err) {
+        results.push({ projectId: pid, sessionId: sid, success: false, error: err.message });
+      }
+    }
+
+    res.json({
+      results,
+      successCount: results.filter(r => r.success).length,
+      failCount: results.filter(r => !r.success).length,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });

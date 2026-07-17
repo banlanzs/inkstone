@@ -7,7 +7,7 @@ CLI History Hub 不使用数据库，直接读写文件系统。数据由三层�
 ## 关联功能
 
 - [API 参考](api-reference.md) - 所有 API 端点的数据都来自本层
-- [浏览与导航](browse-and-navigate.md) - 会话列表数据来自 JSONL 解析 + sidecar
+- [浏览与导航](browse-and-navigate.md) - 统一会话列表数据来自 `GET /api/sessions`（JSONL 解析 + sidecar）
 - [对话详情](conversation-detail.md) - 消息内容来自 JSONL 解析
 - [搜索](search.md) - 搜索直接扫描 JSONL 文件内容
 - [会话管理](session-management.md) - 重命名/标签/收藏写入 sidecar
@@ -181,8 +181,22 @@ const XML_STRIP_TAGS = [
 **命名优先级：** sidecar 的 `customName` > JSONL 中的 rename 记录
 
 **读写时机：**
-- 读取：获取会话列表（`scanProjectSessions`）、获取会话详情、搜索时
+- 读取：统一会话列表（`GET /api/sessions`）、按项目会话列表（`scanProjectSessions`）、获取会话详情、搜索时
 - 写入：`PUT /api/projects/:pid/sessions/:sid/meta`（重命名/加标签/收藏时）
+
+### 统一会话列表字段扩展
+
+`GET /api/sessions` 在聚合各数据源元数据时，额外提供：
+
+| 字段 | 说明 |
+|------|------|
+| `resumeCommand` | 恢复会话的 CLI 命令字符串（如 `claude --resume {id}`） |
+| `sourcePath` | 源 JSONL 文件绝对路径；OpenCode 使用 SQLite，该字段为 `null` |
+| `source` | 数据源标识：`claude` / `codex` / `opencode` |
+| `projectDir` | 项目真实路径（cwd） |
+| `wslDistro` | （可选）WSL 发行版名，仅 WSL Claude 会话 |
+
+这些字段仅出现在统一列表响应中，不写入 sidecar。
 
 ### 内存缓存
 
@@ -208,19 +222,17 @@ const XML_STRIP_TAGS = [
 
 ## 涉及的代码
 
-| 位置 | 文件 | 关键函数/行号 |
-|------|------|--------------|
-| 后端 | server.js:17 | `sessionCache = new Map()` |
-| 后端 | server.js:22-38 | `XML_STRIP_TAGS`, `stripXmlTags()` |
-| 后端 | server.js:48-72 | `isInternalFirstPrompt()`, `checkInternalContent()` — 内部会话检测 |
-| 后端 | server.js:74-82 | `readSidecarMeta()` |
-| 后端 | server.js:87-94 | `writeSidecarMeta()` |
-| 后端 | server.js:99-178 | `extractSessionMeta()` — 含 `isInternal` 标志 |
-| 后端 | server.js:183-222 | `scanProjectSessions()` - 含缓存逻辑 + 内部会话过滤 |
-| 后端 | server.js:193-212 | `getProjectPath()` |
-| 后端 | server.js:217-277 | `parseSessionMessages()` |
-| 后端 | server.js:279-296 | `formatUserMessage()` |
-| 后端 | server.js:298-328 | `formatAssistantMessage()` |
+| 位置 | 文件 | 关键函数 |
+|------|------|----------|
+| 后端 | server.js | `sessionCache = new Map()` |
+| 后端 | server.js | `XML_STRIP_TAGS`, `stripXmlTags()` |
+| 后端 | server.js | `isInternalFirstPrompt()`, `checkInternalContent()` — 内部会话检测 |
+| 后端 | server.js | `readSidecarMeta()`, `writeSidecarMeta()` |
+| 后端 | server.js | `extractSessionMeta()` — 含 `isInternal` 标志 |
+| 后端 | server.js | `scanProjectSessions()` - 含缓存逻辑 + 内部会话过滤 |
+| 后端 | server.js | `getProjectPath()` |
+| 后端 | server.js | `parseSessionMessages()`, `formatUserMessage()`, `formatAssistantMessage()` |
+| 后端 | server.js | `GET /api/sessions` — 跨源聚合，含 `resumeCommand` / `sourcePath` |
 | 后端 | server.js | `listWslProjectDirs()` — 扫描 WSL 发行版中的 Claude 项目目录（30s TTL 缓存） |
 | 后端 | server.js | `normalizeWslProjectPath()` — WSL Linux 路径转 Windows WSL 路径 |
 | 后端 | server.js | `getWslDistroFromDir()` — 从目录路径提取 WSL 发行版名（非 WSL 返回 null） |

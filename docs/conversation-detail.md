@@ -2,11 +2,11 @@
 
 ## 概述
 
-用户点击会话卡片后进入对话详情页，查看完整的对话消息，包括用户提问、助手回复（文本/思考/工具调用）、Token 用量等信息。
+用户点击左侧会话卡片后，在右侧详情面板打开对话详情（`#chatView`），查看完整的对话消息，包括用户提问、助手回复（文本/思考/工具调用）、Token 用量等信息。不再使用独立全页切换，也不再有返回会话列表的 back 按钮（左侧列表始终可见）。
 
 ## 关联功能
 
-- [浏览与导航](browse-and-navigate.md) - 从会话列表点击进入详情
+- [浏览与导航](browse-and-navigate.md) - 从左侧统一会话列表点击进入详情
 - [搜索](search.md) - 搜索结果点击后跳转到对话详情
 - [导出](export.md) - 导出当前对话的消息内容
 - [会话管理](session-management.md) - 详情页头部的重命名/标签/收藏按钮
@@ -171,51 +171,43 @@
 
 ### 对话头部信息
 
-详情页头部包含：
-- 返回按钮（← 回到会话列表）
-- 收藏星标按钮
+详情面板内 `#chatView` 头部包含：
+- 收藏星标按钮（无返回列表按钮；左侧会话列表始终可见）
 - 会话标题（使用 `smartTitle` 逻辑）
 - 重命名按钮
-- Resume 按钮（"▶ Resume"，点击打开系统终端恢复会话，Claude 执行 `claude --resume`，Codex 执行 `codex resume`）+ Prompts 按钮（Toggle 模式：隐藏 AI 回复，只显示 USER 消息）+ Files 按钮（显示文件变更数量角标）+ Hide Tools 按钮（隐藏纯工具调用消息）+ 标签按钮 + 导出按钮
+- Resume 按钮组（"▶ Resume" + 复制恢复命令）+ Prompts 按钮（Toggle 模式：隐藏 AI 回复，只显示 USER 消息）+ Files 按钮（显示文件变更数量角标）+ Hide Tools 按钮（隐藏纯工具调用消息）+ 标签按钮 + 导出按钮 + 删除按钮
 - 元信息行：日期、消息数、git 分支
 - 标签展示区
 
+右侧详情区通过 `.detail-view` / `.detail-view.active` 切换 welcome / chat / stats / timeline / prompts，不再使用旧的 `.view` 全页切换。
+
 ## 涉及的代码
 
-| 位置 | 文件 | 关键函数/行号 |
-|------|------|--------------|
-| 前端 | public/modules/chat-view.js:38-69 | `render()` - 渲染消息列表 |
-| 前端 | public/modules/chat-view.js:74-128 | `loadMore()` - 加载更多消息 |
-| 前端 | public/modules/chat-view.js:134-156 | `getMessagesForExport()` - 导出用数据 |
-| 前端 | public/modules/chat-view.js:177-191 | `createUserTurn()` |
-| 前端 | public/modules/chat-view.js:196-231 | `createAssistantTurn()` |
-| 前端 | public/modules/chat-view.js:236-263 | `createThinkingBlock()`, `createToolBlock()` |
-| 前端 | public/modules/chat-view.js:269-292 | `bindToggleEvents()` |
+| 位置 | 文件 | 关键函数 |
+|------|------|----------|
+| 前端 | public/modules/chat-view.js | `render()` - 渲染消息列表 |
+| 前端 | public/modules/chat-view.js | `loadMore()` - 加载更多消息 |
+| 前端 | public/modules/chat-view.js | `getMessagesForExport()` - 导出用数据 |
+| 前端 | public/modules/chat-view.js | `createUserTurn()` |
+| 前端 | public/modules/chat-view.js | `createAssistantTurn()` |
+| 前端 | public/modules/chat-view.js | `createThinkingBlock()`, `createToolBlock()` |
+| 前端 | public/modules/chat-view.js | `bindToggleEvents()` |
 | 前端 | public/modules/chat-view.js | `openSearch()`, `closeSearch()`, `executeSearch()`, `goToMatch()` - 会话内搜索 |
-| 前端 | public/index.html | `#chatSearchBar` - 搜索条 HTML |
-| 前端 | public/style.css | `.chat-search-bar`, `mark.chat-search-match` - 搜索条和高亮样式 |
+| 前端 | public/index.html | `#chatView`（`.detail-view`）、`#chatSearchBar` |
+| 前端 | public/style.css | `.detail-view`, `.chat-search-bar`, `mark.chat-search-match` |
 | 前端 | public/modules/diff-view.js | `DiffView` 模块 - 全屏 Diff Modal |
-| 前端 | public/modules/diff-view.js:init() | 初始化 DOM 引用、绑定按钮和键盘事件 |
-| 前端 | public/modules/diff-view.js:setFileChanges() | 接收后端文件变更数据、更新角标 |
-| 前端 | public/modules/diff-view.js:open()/close() | 打开/关闭全屏 Modal |
-| 前端 | public/modules/diff-view.js:renderSidebar() | 渲染左侧文件列表（含行数统计） |
-| 前端 | public/modules/diff-view.js:renderDiff() | 渲染右侧 Diff 内容区 + 变更导航按钮 |
-| 前端 | public/modules/diff-view.js:computeLineDiff() | LCS 算法逐行对齐 |
-| 前端 | public/modules/diff-view.js:createEditTable() | Side-by-side Edit diff（LCS 对齐 + 行号） |
-| 前端 | public/modules/diff-view.js:createWriteTable() | Side-by-side Write diff（行号 + 绿色新建） |
-| 前端 | public/modules/diff-view.js:navigateFile() | Prev/Next 文件切换 |
-| 前端 | public/modules/diff-view.js:navigateChunk() | ▲/▼ 变更块跳转 |
-| 前端 | public/modules/diff-view.js:collectChangeChunks() | 收集 diff 中所有变更块位置 |
-| 前端 | public/modules/diff-view.js:goToMessage() | 关闭弹窗并跳转到对应消息 |
-| 前端 | public/app.js:openSession() | 加载会话数据 + 传递 fileChanges 到 DiffView |
-| 前端 | public/app.js:setupChatHeader() | 设置对话头部信息 + Resume 按钮文案切换 |
-| 前端 | public/app.js:resumeSession() | Resume 按钮：调用后端打开终端恢复会话 |
-| 前端 | public/app.js:isCodexProject() | 判断是否 Codex 项目 |
-| 后端 | server.js:openTerminalWithCommand() | 跨平台打开系统终端执行命令 |
-| 后端 | server.js:`POST /api/open-terminal` | Resume 按钮后端接口 |
-| 后端 | server.js:extractFileChanges() | 从消息中提取 Edit/Write 操作 |
-| 后端 | server.js:parseSessionMessages() | 消息解析 + 合并 |
-| 后端 | server.js:GET /api/projects/:pid/sessions/:sid | 会话详情 API（含 fileChanges） |
+| 前端 | public/modules/diff-view.js | `init()`, `setFileChanges()`, `open()`/`close()` |
+| 前端 | public/modules/diff-view.js | `renderSidebar()`, `renderDiff()`, `computeLineDiff()` |
+| 前端 | public/modules/diff-view.js | `createEditTable()`, `createWriteTable()` |
+| 前端 | public/modules/diff-view.js | `navigateFile()`, `navigateChunk()`, `collectChangeChunks()`, `goToMessage()` |
+| 前端 | public/app.js | `openSession()` - 加载会话数据 + 设置 `state.selectedSession` + 传递 fileChanges |
+| 前端 | public/app.js | `setupChatHeader()` - 设置对话头部信息 + Resume 按钮 |
+| 前端 | public/app.js | `resumeSession()` - Resume 按钮：调用后端打开终端恢复会话 |
+| 后端 | server.js | `openTerminalWithCommand()` - 跨平台打开系统终端执行命令 |
+| 后端 | server.js | `POST /api/open-terminal` - Resume 按钮后端接口 |
+| 后端 | server.js | `extractFileChanges()` - 从消息中提取 Edit/Write 操作 |
+| 后端 | server.js | `parseSessionMessages()` - 消息解析 + 合并 |
+| 后端 | server.js | `GET /api/projects/:pid/sessions/:sid` - 会话详情 API（含 fileChanges） |
 
 ## API 接口
 
@@ -232,14 +224,14 @@
 
 ### 如果要修改分页策略
 
-1. 后端分页逻辑在 `server.js:418-441`（page 从尾部切片）
-2. 前端分页状态在 `chat-view.js:10-13`（`_currentPage`, `_totalPages`）
-3. 加载更多逻辑在 `chat-view.js:74-128`
+1. 后端分页逻辑在 session detail 路由中（page 从尾部切片）
+2. 前端分页状态在 `chat-view.js`（`_currentPage`, `_totalPages`）
+3. 加载更多逻辑在 `chat-view.js` 的 `loadMore()`
 4. 注意滚动位置保持的逻辑（`prevScrollHeight`）
 
 ### 如果要修改消息合并规则
 
-1. 合并逻辑在 `server.js:246-274`（`parseSessionMessages` 中的 merged 循环）
+1. 合并逻辑在 `server.js` 的 `parseSessionMessages` 中的 merged 循环
 2. 注意 usage 的累加和 blocks 的拼接顺序
 3. 修改后需检查导出功能是否正确
 
@@ -254,3 +246,4 @@
 ### 最近优化记录 (Recent Updates)
 - **长对话导航**：加入页面右下角的悬浮按钮（回到顶部/直达底部），利用 `chatMessages` 的 scroll 事件配合 `debounce` 动态显隐。
 - **全局搜索高亮靶点**：结合 `search.js` 传来的 `activeSearchKeyword`，利用原生 `TreeWalker` 扫描 DOM 文本树，将命中的词汇用 `<mark class="flash-highlight">` 强光包裹、动画淡出，并使用 `scrollIntoView` 居中直达。
+- **双栏布局**：对话详情改为右侧 `#detailPanel` 内嵌 `.detail-view`，移除 back 按钮与独立会话列表页。

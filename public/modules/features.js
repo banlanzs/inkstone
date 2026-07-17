@@ -170,8 +170,9 @@ window.Features = (function () {
     var App = window.App;
     if (!App || !App.state) return;
 
-    var pid = App.state.currentProjectId;
-    var sid = App.state.currentSessionId;
+    var session = App.state.selectedSession;
+    var pid = session ? session.projectId : null;
+    var sid = session ? session.sessionId : null;
     if (!pid || !sid) return;
 
     try {
@@ -193,8 +194,8 @@ window.Features = (function () {
       closeModal(renameModal);
 
       // Refresh session list in background
-      if (typeof App.loadSessions === 'function') {
-        App.loadSessions(pid);
+      if (typeof App.loadAllSessions === 'function') {
+        App.loadAllSessions();
       }
     } catch (err) {
       console.error('Rename failed:', err);
@@ -246,8 +247,9 @@ window.Features = (function () {
       return;
     }
 
-    var pid = App.state.currentProjectId;
-    var sid = App.state.currentSessionId;
+    var session = App.state.selectedSession;
+    var pid = session ? session.projectId : null;
+    var sid = session ? session.sessionId : null;
 
     // Save tags on close
     if (pid && sid) {
@@ -267,8 +269,8 @@ window.Features = (function () {
         updateTagsDisplay();
 
         // Refresh session list in background
-        if (typeof App.loadSessions === 'function') {
-          App.loadSessions(pid);
+        if (typeof App.loadAllSessions === 'function') {
+          App.loadAllSessions();
         }
       } catch (err) {
         console.error('Failed to save tags:', err);
@@ -504,8 +506,9 @@ window.Features = (function () {
     var App = window.App;
     if (!App || !App.state) return;
 
-    var pid = App.state.currentProjectId;
-    var sid = App.state.currentSessionId;
+    var session = App.state.selectedSession;
+    var pid = session ? session.projectId : null;
+    var sid = session ? session.sessionId : null;
     if (!pid || !sid) return;
 
     var meta = App.state.currentSessionMeta || {};
@@ -529,8 +532,8 @@ window.Features = (function () {
       showToast(newFavorite ? 'Added to favorites' : 'Removed from favorites');
 
       // Refresh session list in background
-      if (typeof App.loadSessions === 'function') {
-        App.loadSessions(pid);
+      if (typeof App.loadAllSessions === 'function') {
+        App.loadAllSessions();
       }
     } catch (err) {
       console.error('Toggle favorite failed:', err);
@@ -573,8 +576,9 @@ window.Features = (function () {
     var App = window.App;
     if (!App || !App.state) return;
 
-    var pid = App.state.currentProjectId;
-    var sid = App.state.currentSessionId;
+    var session = App.state.selectedSession;
+    var pid = session ? session.projectId : null;
+    var sid = session ? session.sessionId : null;
     if (!pid || !sid) return;
 
     try {
@@ -587,16 +591,26 @@ window.Features = (function () {
       closeModal(deleteModal);
       showToast('Session deleted');
 
-      // Navigate back to session list
+      // Remove from local list and re-render
+      if (App.state.allSessions) {
+        App.state.allSessions = App.state.allSessions.filter(function (s) {
+          return !(s.sessionId === sid && s.projectId === pid);
+        });
+      }
+      App.state.selectedSession = null;
+      App.state.currentMessages = [];
+      App.state.currentSessionMeta = {};
+
+      // Navigate back to welcome
       if (typeof App.goBackToSessions === 'function') {
         App.goBackToSessions();
       } else if (window.Router && typeof window.Router.navigate === 'function') {
-        window.Router.navigate('project/' + encodeURIComponent(pid));
+        window.Router.navigate('#/');
       }
 
       // Refresh session list
-      if (typeof App.loadSessions === 'function') {
-        App.loadSessions(pid);
+      if (typeof App.loadAllSessions === 'function') {
+        App.loadAllSessions();
       }
     } catch (err) {
       console.error('Delete failed:', err);

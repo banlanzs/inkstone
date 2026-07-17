@@ -63,6 +63,9 @@ window.ChatView = (function () {
       });
     }
 
+    // Initialize TOC (floating button + sidebar)
+    initToc();
+
     // Chat search bar elements
     chatSearchBar = document.getElementById('chatSearchBar');
     chatSearchInput = document.getElementById('chatSearchInput');
@@ -228,6 +231,7 @@ window.ChatView = (function () {
     });
 
     bindToggleEvents(messagesContainer);
+    buildToc();
 
     if (chatMessages) {
       chatMessages.scrollTop = 0;
@@ -366,6 +370,9 @@ window.ChatView = (function () {
     // Bind toggle events for thinking/tool blocks
     bindToggleEvents(messagesContainer);
 
+    // Build TOC for long conversations
+    buildToc();
+
     if (opts.searchKeyword) {
       highlightKeywordInDOM(messagesContainer, opts.searchKeyword);
       setTimeout(updateScrollButtons, 200);
@@ -388,8 +395,9 @@ window.ChatView = (function () {
     if (!App || !App.state) return;
 
     var nextPage = _currentPage + 1;
-    var pid = App.state.currentProjectId;
-    var sid = App.state.currentSessionId;
+    var session = App.state.selectedSession;
+    var pid = session ? session.projectId : null;
+    var sid = session ? session.sessionId : null;
 
     if (!pid || !sid) return;
 
@@ -538,6 +546,9 @@ window.ChatView = (function () {
       })(rawText);
     }
 
+    // Long message collapse for user messages
+    applyLongMessageCollapse(div, rawText);
+
     return div;
   }
 
@@ -601,7 +612,19 @@ window.ChatView = (function () {
         '<span class="message-role assistant">' + escapeHtml(modelName) + '</span>' +
         '<span class="message-time">' + escapeHtml(timeStr) + '</span>' +
         (tokenStr ? '<span class="token-info">' + tokenStr + '</span>' : '') +
+        '<button class="btn-copy-msg" title="Copy">' +
+          '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>' +
+        '</button>' +
       '</div>';
+
+    // Collect plain text for copy + collapse
+    var plainTextParts = [];
+    if (msg.blocks && msg.blocks.length > 0) {
+      for (var bi = 0; bi < msg.blocks.length; bi++) {
+        if (msg.blocks[bi].type === 'text' && msg.blocks[bi].text) plainTextParts.push(msg.blocks[bi].text);
+      }
+    }
+    var plainText = plainTextParts.join('\n');
 
     var bodyHtml = '<div class="turn-body assistant-body">';
     if (msg.blocks && msg.blocks.length > 0) {
@@ -621,7 +644,117 @@ window.ChatView = (function () {
     bodyHtml += '</div>';
 
     div.innerHTML = headerHtml + bodyHtml;
+
+    // Copy button
+    var copyBtn = div.querySelector('.btn-copy-msg');
+    if (copyBtn) {
+      (function (text) {
+        copyBtn.addEventListener('click', function () {
+          copyToClipboard(text);
+        });
+      })(plainText);
+    }
+
+    // Long message collapse for assistant text
+    applyLongMessageCollapse(div, plainText);
+
     return div;
+  }
+
+  // === Long message collapse (3000 chars threshold, 1500 collapsed) ===
+  var COLLAPSE_THRESHOLD = 3000;
+
+  function applyLongMessageCollapse(turnDiv, plainText) {
+    if (!plainText || plainText.length <= COLLAPSE_THRESHOLD) return;
+    var body = turnDiv.querySelector('.turn-body');
+    if (!body) return;
+    turnDiv.classList.add('collapsed');
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'expand-toggle';
+    btn.innerHTML = '&#9660; Expand full content (' + Math.round(plainText.length / 1000) + 'k)';
+    btn.setAttribute('aria-expanded', 'false');
+    btn.addEventListener('click', function () {
+      var expanded = turnDiv.classList.toggle('collapsed');
+      // toggle returns true if class was added (now collapsed)
+      var isCollapsed = turnDiv.classList.contains('collapsed');
+      btn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+      btn.innerHTML = isCollapsed
+        ? '&#9660; Expand full content (' + Math.round(plainText.length / 1000) + 'k)'
+        : '&#9650; Collapse';
+    });
+    body.parentNode.insertBefore(btn, body.nextSibling);
+  }
+
+  // === Table of Contents (TOC) for user messages ===
+  function buildToc() {
+    var tocSidebar = document.getElementById('tocSidebar');
+    var tocList = document.getElementById('tocList');
+    var tocFab = document.getElementById('tocFab');
+    var chatView = document.getElementById('chatView');
+    if (!tocSidebar || !tocList || !messagesContainer) return;
+
+    // Collect user turns
+    var userTurns = messagesContainer.querySelectorAll('.message-turn[data-role="user"]');
+    if (userTurns.length <= 2) {
+      tocSidebar.classList.add('hidden');
+      if (tocFab) tocFab.classList.add('hidden');
+      if (chatView) chatView.classList.remove('with-toc');
+      return;
+    }
+
+    tocList.innerHTML = '';
+    for (var i = 0; i < userTurns.length; i++) {
+      var turn = userTurns[i];
+      // Assign id for scroll
+      if (!turn.id) turn.id = 'msg-turn-' + i;
+      var bodyEl = turn.querySelector('.turn-body');
+      var preview = bodyEl ? (bodyEl.textContent || '').trim().slice(0, 50) : '';
+      if (preview.length === 50) preview += '…';
+
+      var item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'toc-item';
+      item.innerHTML =
+        '<span class="toc-number">' + (i + 1) + '</span>' +
+        '<span class="toc-preview">' + escapeHtml(preview) + '</span>';
+      (function (targetId) {
+        item.addEventListener('click', function () {
+          var el = document.getElementById(targetId);
+          if (el && chatMessages) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            el.classList.add('toc-highlight');
+            setTimeout(function () { el.classList.remove('toc-highlight'); }, 2000);
+          }
+          // Hide mobile TOC if open
+          if (window.innerWidth < 1100 && tocSidebar) {
+            tocSidebar.classList.add('hidden');
+          }
+        });
+      })(turn.id);
+      tocList.appendChild(item);
+    }
+
+    // Show sidebar on wide screens, FAB on narrow
+    if (window.innerWidth >= 1100) {
+      tocSidebar.classList.remove('hidden');
+      if (tocFab) tocFab.classList.add('hidden');
+      if (chatView) chatView.classList.add('with-toc');
+    } else {
+      tocSidebar.classList.add('hidden');
+      if (tocFab) tocFab.classList.remove('hidden');
+      if (chatView) chatView.classList.remove('with-toc');
+    }
+  }
+
+  function initToc() {
+    var tocFab = document.getElementById('tocFab');
+    var tocSidebar = document.getElementById('tocSidebar');
+    if (tocFab && tocSidebar) {
+      tocFab.addEventListener('click', function () {
+        tocSidebar.classList.toggle('hidden');
+      });
+    }
   }
 
   /**

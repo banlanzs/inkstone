@@ -7,7 +7,7 @@
 ## 关联功能
 
 - [数据存储](data-storage.md) - sidecar 文件的存储机制
-- [浏览与导航](browse-and-navigate.md) - 收藏状态影响列表排序（Pinned 分组）；标签显示在会话卡片上
+- [浏览与导航](browse-and-navigate.md) - 收藏状态影响列表排序（收藏置顶）；标签显示在会话卡片上
 - [对话详情](conversation-detail.md) - 详情页头部的管理按钮
 - [导出](export.md) - 导出按钮与管理按钮同在详情页头部
 - [API 参考](api-reference.md) - 使用 `/api/projects/:pid/sessions/:sid/meta` 和 `/api/tags`
@@ -27,7 +27,7 @@
 3. 按 Enter 或点 Save 保存
 4. 调用 `PUT /api/.../meta` 写入 `{ customName: "新名称" }`
 5. 更新详情页标题
-6. 后台刷新会话列表（`App.loadSessions()`）
+6. 后台刷新统一会话列表（`App.loadAllSessions()`）
 
 **关闭：** 点 Cancel / 点遮罩层 / 按 Escape
 
@@ -46,12 +46,12 @@
 2. 调用 `PUT /api/.../meta` 写入 `{ isFavorite: true/false }`
 3. 更新星标按钮外观（空心星 ↔ 实心星）
 4. 显示 Toast 提示 "Added to favorites" / "Removed from favorites"
-5. 后台刷新会话列表
+5. 后台刷新统一会话列表（`App.loadAllSessions()`）
 
 **列表中的效果：**
-- 收藏的会话显示在 "Pinned" 分组中，置于所有时间分组之上
-- 会话卡片显示实心星标
-- 取消收藏后回到对应的时间分组
+- 后端 `GET /api/sessions` 将收藏会话排在前面
+- 会话卡片显示实心星标并带 `.favorited` 类
+- 取消收藏后按 `lastActiveAt` 回到普通排序位置
 
 ### 标签
 
@@ -68,7 +68,7 @@
 6. 点 Done / 点遮罩层 / 按 Escape 关闭弹窗
 7. **关闭时自动保存**：调用 `PUT /api/.../meta` 写入 `{ tags: [...] }`
 8. 更新详情页头部的标签展示
-9. 后台刷新会话列表
+9. 后台刷新统一会话列表（`App.loadAllSessions()`）
 
 **建议标签：** 从所有项目的 sidecar 中收集去重，排除当前会话已有的标签。
 
@@ -88,12 +88,13 @@
 3. 点击 Delete 确认删除
 4. 调用 `PUT /api/.../meta` 写入 `{ isDeleted: true }`
 5. 显示 Toast 提示 "Session deleted"
-6. 自动返回会话列表页
-7. 刷新会话列表（已删除的会话不再显示）
+6. 清除当前选中会话并回到欢迎视图
+7. 刷新统一会话列表（`App.loadAllSessions()`，已删除的会话不再显示）
 
 **取消：** 点 Cancel / 点遮罩层 / 按 Escape
 
 **过滤范围：** 被删除的会话在以下位置被过滤：
+- 统一会话列表（`GET /api/sessions`）
 - 项目列表中的会话数量统计
 - 会话列表（sessions-full）
 - 全局搜索结果
@@ -104,17 +105,17 @@
 
 ## 涉及的代码
 
-| 位置 | 文件 | 关键函数/行号 |
-|------|------|--------------|
-| 前端 | public/modules/features.js:131-178 | 重命名：`openRenameModal()`, `saveRename()` |
-| 前端 | public/modules/features.js:184-331 | 标签：`openTagModal()`, `closeTagModal()`, `addTagFromInput()`, `removeTag()`, `renderTagList()`, `renderTagSuggestions()` |
-| 前端 | public/modules/features.js:479-527 | 收藏：`toggleFavorite()`, `updateFavoriteButton()` |
+| 位置 | 文件 | 关键函数 |
+|------|------|----------|
+| 前端 | public/modules/features.js | 重命名：`openRenameModal()`, `saveRename()` |
+| 前端 | public/modules/features.js | 标签：`openTagModal()`, `closeTagModal()`, `addTagFromInput()`, `removeTag()`, `renderTagList()`, `renderTagSuggestions()` |
+| 前端 | public/modules/features.js | 收藏：`toggleFavorite()`, `updateFavoriteButton()` |
 | 前端 | public/modules/features.js | 删除：`openDeleteModal()`, `confirmDelete()` |
-| 前端 | public/modules/features.js:533-601 | 通用：`closeModal()`, `showToast()`, `apiPut()` |
-| 前端 | public/app.js:665-674 | `updateFavoriteButton()` (App 侧的外观更新) |
+| 前端 | public/modules/features.js | 通用：`closeModal()`, `showToast()`, `apiPut()`；保存后调用 `App.loadAllSessions()` |
+| 前端 | public/app.js | `state.selectedSession`, `state.currentSessionMeta`, `updateFavoriteButton()` |
 | 后端 | server.js | `PUT /api/projects/:pid/sessions/:sid/meta`（支持 Claude 和 Codex 会话） |
 | 后端 | server.js | `GET /api/tags` |
-| 后端 | server.js:47-70 | `readSidecarMeta()`, `writeSidecarMeta()` |
+| 后端 | server.js | `readSidecarMeta()`, `writeSidecarMeta()` |
 
 ## API 接口
 
@@ -128,14 +129,15 @@
 1. 后端 `server.js` 的 `PUT /meta` 路由中添加新字段的处理（`req.body.newField`）
 2. 后端 `extractSessionMeta()` 中从 sidecar 读取新字段并包含在返回值中
 3. 前端 `features.js` 中添加对应的 UI 和交互逻辑
-4. 更新 `app.js` 的 `state.currentSessionMeta` 包含新字段
-5. 更新 [数据存储](data-storage.md) 文档中的 sidecar 格式说明
+4. 更新 `app.js` 的 `state.currentSessionMeta` / `state.selectedSession` 包含新字段
+5. 若字段需出现在左侧列表，同步更新 `GET /api/sessions` 的映射
+6. 更新 [数据存储](data-storage.md) 文档中的 sidecar 格式说明
 
 ### 如果要从列表页直接管理会话
 
 1. 在 `app.js` 的 `createSessionCard()` 中添加操作按钮
 2. 注意不要让按钮点击事件冒泡到卡片的 click 事件（`e.stopPropagation()`）
-3. 管理操作完成后调用 `applyFilters()` 刷新列表
+3. 管理操作完成后调用 `App.loadAllSessions()` 或 `applyFilters()` 刷新列表
 
 ### 如果要支持批量操作
 

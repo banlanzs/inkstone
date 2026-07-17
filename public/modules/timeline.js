@@ -278,9 +278,14 @@ window.Timeline = (function () {
           var pid = item.dataset.project;
           var sid = item.dataset.session;
           if (pid && sid && App) {
-            App.selectProject(pid).then(function () {
-              App.openSession(sid);
-            });
+            // Build a minimal session object and open directly
+            var session = { projectId: pid, sessionId: sid, source: 'claude', title: sid.slice(0, 8) };
+            // Try to find the session in the loaded list for accurate source
+            if (App.state && App.state.allSessions) {
+              var found = App.state.allSessions.find(function (s) { return s.sessionId === sid && s.projectId === pid; });
+              if (found) session = found;
+            }
+            App.openSession(session);
           }
         });
       })(items[j]);

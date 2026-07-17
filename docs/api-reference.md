@@ -2,12 +2,12 @@
 
 ## 概述
 
-CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server.js` 中。所有接口返回 JSON 格式数据，错误时返回 `{ error: string }`。
+CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.js` 中。所有接口返回 JSON 格式数据，错误时返回 `{ error: string }`。其中 `GET /api/sessions` 为双栏布局下的统一会话列表入口，其余项目/会话级端点保留供详情页、统计、导出等场景使用。
 
 ## 关联功能
 
 - [数据存储](data-storage.md) - API 的数据来源：JSONL 文件解析和 sidecar 元数据读写
-- [浏览与导航](browse-and-navigate.md) - 使用 `/api/projects` 和 `/api/projects/:pid/sessions-full`
+- [浏览与导航](browse-and-navigate.md) - 使用 `/api/sessions`（主入口），以及 `/api/projects` 和 `/api/projects/:pid/sessions-full`
 - [对话详情](conversation-detail.md) - 使用 `/api/projects/:pid/sessions/:sid`（含分页）
 - [搜索](search.md) - 使用 `/api/search`
 - [会话管理](session-management.md) - 使用 `/api/projects/:pid/sessions/:sid/meta` 和 `/api/tags`
@@ -21,21 +21,93 @@ CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server
 
 | # | 方法 | 路径 | 说明 |
 |---|------|------|------|
-| 1 | GET | `/api/projects` | 获取所有项目列表 |
-| 2 | GET | `/api/projects/:pid/sessions-full` | 获取项目下的所有会话元数据 |
-| 3 | GET | `/api/projects/:pid/sessions/:sid` | 获取单个会话的完整消息 |
-| 4 | PUT | `/api/projects/:pid/sessions/:sid/meta` | 更新会话元数据（重命名/标签/收藏） |
-| 5 | GET | `/api/search` | 全局全文搜索 |
-| 6 | GET | `/api/stats` | Token 用量统计 |
-| 7 | GET | `/api/timeline` | 时间线热力图数据 |
-| 8 | GET | `/api/tags` | 获取所有已用标签 |
-| 9 | GET | `/api/prompts` | 用户 Prompt 列表 |
-| 10 | POST | `/api/open-terminal` | 打开系统终端恢复会话 |
+| 1 | GET | `/api/sessions` | **统一会话列表**（跨 Claude / Codex / OpenCode） |
+| 2 | GET | `/api/projects` | 获取所有项目列表 |
+| 3 | GET | `/api/projects/:pid/sessions-full` | 获取项目下的所有会话元数据 |
+| 4 | GET | `/api/projects/:pid/sessions/:sid` | 获取单个会话的完整消息 |
+| 5 | PUT | `/api/projects/:pid/sessions/:sid/meta` | 更新会话元数据（重命名/标签/收藏） |
+| 6 | GET | `/api/search` | 全局全文搜索 |
+| 7 | GET | `/api/stats` | Token 用量统计 |
+| 8 | GET | `/api/timeline` | 时间线热力图数据 |
+| 9 | GET | `/api/tags` | 获取所有已用标签 |
+| 10 | GET | `/api/prompts` | 用户 Prompt 列表 |
+| 11 | POST | `/api/open-terminal` | 打开系统终端恢复会话 |
+| 12 | GET | `/api/resume-command` | 获取恢复会话的 CLI 命令 |
+
+---
+
+<a id="sessions"></a>
+## 1. GET /api/sessions
+
+跨数据源统一会话列表，供双栏布局的左侧面板使用。聚合 Claude Code、OpenAI Codex CLI、OpenCode CLI（含 WSL 中的 Claude 会话）的全部会话。
+
+### 请求
+
+| 参数 | 位置 | 说明 |
+|------|------|------|
+| `source` | Query | 可选。按数据源过滤：`claude` / `codex` / `opencode` |
+
+### 响应
+
+```json
+[
+  {
+    "sessionId": "abc123-def456",
+    "title": "排序项目",
+    "projectId": "-Users-username-myproject",
+    "projectDir": "/Users/username/myproject",
+    "source": "claude",
+    "createdAt": "2026-03-01T10:00:00Z",
+    "lastActiveAt": "2026-03-01T11:30:00Z",
+    "messageCount": 24,
+    "tags": ["算法", "重要"],
+    "isFavorite": true,
+    "resumeCommand": "claude --resume abc123-def456",
+    "sourcePath": "/Users/username/.claude/projects/-Users-username-myproject/abc123-def456.jsonl"
+  }
+]
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `sessionId` | string | 会话 ID |
+| `title` | string | 显示名称（displayName，已含 smart title 逻辑） |
+| `projectId` | string | 项目 ID（路由用，URL 编码安全） |
+| `projectDir` | string\|null | 项目真实路径（从 JSONL 的 `cwd` 字段获取） |
+| `source` | string | 数据来源：`"claude"` / `"codex"` / `"opencode"` |
+| `createdAt` | string\|null | 最早时间戳 |
+| `lastActiveAt` | string\|null | 最晚时间戳 |
+| `messageCount` | number | 消息数量 |
+| `tags` | string[] | 标签列表（从 sidecar 获取） |
+| `isFavorite` | boolean | 是否收藏 |
+| `resumeCommand` | string | 恢复会话的 CLI 命令（`claude --resume` / `codex resume` / `opencode -s`） |
+| `sourcePath` | string\|null | JSONL 文件路径（OpenCode 为 `null`，因使用 SQLite） |
+| `wslDistro` | string\|undefined | WSL 发行版名（仅 WSL Claude 会话存在） |
+
+### 排序
+
+收藏（`isFavorite`）优先，再按 `lastActiveAt` 降序排列。
+
+### 实现细节
+
+- 分别扫描 Claude（含 WSL）、Codex、OpenCode 三个数据源
+- 复用已有的 `scanProjectSessions()`、`getCodexProjects()`、`getOpenCodeProjects()` 等函数
+- 已删除（`isDeleted`）和空（`messageCount === 0`）的会话被过滤
+- 响应为扁平数组，前端通过 `sourceFilter` 下拉做客户端筛选
+
+### 涉及代码
+
+| 文件 | 函数 |
+|------|------|
+| server.js | `GET /api/sessions` 路由 |
+| server.js | `listProjectDirs()`, `listWslProjectDirs()`, `scanProjectSessions()` |
+| server.js | `getCodexProjects()`, `extractCodexSessionMeta()` |
+| server.js | `getOpenCodeProjects()`, `extractOpenCodeSessionMeta()` |
 
 ---
 
 <a id="projects"></a>
-## 1. GET /api/projects
+## 2. GET /api/projects
 
 获取所有包含会话的项目列表。
 
@@ -97,7 +169,7 @@ CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server
 ---
 
 <a id="sessions-full"></a>
-## 2. GET /api/projects/:pid/sessions-full
+## 3. GET /api/projects/:pid/sessions-full
 
 获取指定项目下所有会话的元数据列表。
 
@@ -163,7 +235,7 @@ CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server
 ---
 
 <a id="session-detail"></a>
-## 3. GET /api/projects/:pid/sessions/:sid
+## 4. GET /api/projects/:pid/sessions/:sid
 
 获取单个会话的完整消息内容，支持分页。
 
@@ -318,7 +390,7 @@ CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server
 ---
 
 <a id="meta"></a>
-## 4. PUT /api/projects/:pid/sessions/:sid/meta
+## 5. PUT /api/projects/:pid/sessions/:sid/meta
 
 更新会话的 sidecar 元数据。
 
@@ -374,7 +446,7 @@ CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server
 ---
 
 <a id="search"></a>
-## 5. GET /api/search
+## 6. GET /api/search
 
 全局全文搜索，搜索所有会话的消息内容。
 
@@ -427,7 +499,7 @@ CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server
 ---
 
 <a id="stats"></a>
-## 6. GET /api/stats
+## 7. GET /api/stats
 
 获取 Token 用量统计数据。
 
@@ -492,7 +564,7 @@ CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server
 ---
 
 <a id="timeline"></a>
-## 7. GET /api/timeline
+## 8. GET /api/timeline
 
 获取时间线热力图数据，按天聚合会话活跃度。
 
@@ -558,7 +630,7 @@ CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server
 ---
 
 <a id="tags"></a>
-## 8. GET /api/tags
+## 9. GET /api/tags
 
 获取所有已使用的标签列表（跨所有项目去重）。
 
@@ -589,7 +661,7 @@ CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server
 ---
 
 <a id="prompts"></a>
-## 9. GET /api/prompts
+## 10. GET /api/prompts
 
 获取用户 Prompt 列表，支持按项目和会话筛选，支持分页。
 
@@ -652,7 +724,7 @@ CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server
 ---
 
 <a id="open-terminal"></a>
-## 10. POST /api/open-terminal
+## 11. POST /api/open-terminal
 
 打开系统终端并恢复 CLI 会话（Claude）或进入项目目录（Codex）。
 
@@ -708,6 +780,52 @@ CLI History Hub 后端提供 10 个 RESTful API 端点，全部定义在 `server
 | server.js | `isCodexProject()` - 判断项目来源 |
 | server.js | `getProjectPath()` - 解析 Claude 项目路径 |
 | server.js | `getCodexProjects()` - 获取 Codex 项目列表 |
+
+---
+
+<a id="resume-command"></a>
+## 12. GET /api/resume-command
+
+获取恢复指定会话的 CLI 命令字符串（用于前端"复制恢复命令"按钮）。不打开终端，仅返回命令文本。
+
+### 请求
+
+| 参数 | 位置 | 说明 |
+|------|------|------|
+| `projectId` | Query | **必填**。项目 ID |
+| `sessionId` | Query | **必填**。会话 ID |
+
+### 响应
+
+成功：
+```json
+{
+  "command": "claude --resume abc123-def456"
+}
+```
+
+失败：
+```json
+{
+  "error": "Missing projectId or sessionId"
+}
+```
+
+### 实现细节
+
+- 根据 `isCodexProject()` / `isOpenCodeProject()` 判断数据源
+- **Codex 会话**：通过 `readCodexSessionHead()` 读取 JSONL 首行拿到真实 `id`，再拼 `codex resume {realSessionId}`
+- **OpenCode 会话**：返回 `opencode -s {sessionId}`
+- **Claude 会话**：返回 `claude --resume {sessionId}`
+- 若 Codex 项目不存在，返回 404
+
+### 涉及代码
+
+| 文件 | 函数 |
+|------|------|
+| server.js | `GET /api/resume-command` 路由 |
+| server.js | `isCodexProject()`, `isOpenCodeProject()` |
+| server.js | `getCodexProjects()`, `readCodexSessionHead()` |
 
 ---
 

@@ -33,3 +33,6 @@ tmp/
 dist/
 cc-switch/
 .claude/
+reference/
+.codex/
+.playwright-mcp/

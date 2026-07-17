@@ -15,13 +15,13 @@ node server.js # 启动服务，http://localhost:3456
 ## 项目结构
 
 ```
-server.js                 # 全部后端逻辑（Express + 10 个 API + JSONL 解析 + 缓存）
+server.js                 # 全部后端逻辑（Express + API 端点 + JSONL 解析 + 缓存）
 public/
-  index.html              # SPA 入口（6 视图 + 6 弹窗）
+  index.html              # SPA 入口：topNav + 双栏布局（sessionPanel + detailPanel）+ 弹窗
   style.css               # 全局 CSS，暗色主题
-  app.js                  # 主应用（window.App）：状态管理、视图切换、项目/会话列表
+  app.js                  # 主应用（window.App）：loadAllSessions、applyFilters、openSession、showView、双栏交互
   modules/
-    router.js             # Hash 路由（window.Router）
+    router.js             # Hash 路由（window.Router，含旧 #/project/ 向后兼容）
     chat-view.js          # 消息渲染 + 分页（window.ChatView）
     search.js             # 全局搜索弹窗（window.Search）
     stats.js              # 统计面板 + Canvas 图表（window.Stats）
@@ -43,11 +43,14 @@ docs/                     # 项目文档（详见 docs/README.md）
 - 各模块暴露为 `window.Router`、`window.Search`、`window.ChatView`、`window.Stats`、`window.Features`
 - `app.js`（`window.App`）是主编排器，调用各模块的 `init()` 并暴露共享工具函数：`api()`, `escapeHtml()`, `formatDate()`, `formatTime()`, `showView()`, `showToast()`
 - Router ↔ App 双向调用，用 `_routerDriven` 和 `_navigating` 标志防止循环
+- 布局：顶部 `#topNav` + 双栏 `#mainContainer`（`#sessionPanel` 会话列表 + `#splitter` + `#detailPanel` 详情区，详情区内多个 `.detail-view` 切换）
+- 路由：`#/session/{source}/{projectId}/{sessionId}`（保留旧 `#/project/{pid}/session/{sid}` 向后兼容）
 
-## 10 个 API 端点
+## API 端点
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
+| GET | `/api/sessions` | **统一会话列表**（跨 Claude / Codex / OpenCode，左侧面板主入口） |
 | GET | `/api/projects` | 项目列表 |
 | GET | `/api/projects/:pid/sessions-full` | 会话元数据列表（带缓存） |
 | GET | `/api/projects/:pid/sessions/:sid` | 会话消息（支持 `?page=N&pageSize=30` 分页） |
@@ -58,6 +61,7 @@ docs/                     # 项目文档（详见 docs/README.md）
 | GET | `/api/timeline` | 时间线热力图数据 |
 | GET | `/api/prompts` | 用户 Prompt 列表 |
 | POST | `/api/open-terminal` | 打开系统终端恢复会话 |
+| GET | `/api/resume-command` | 获取恢复会话的 CLI 命令 |
 
 ## 数据层要点
 
@@ -92,8 +96,9 @@ docs/                     # 项目文档（详见 docs/README.md）
 | 改了什么 | 要更新哪些文档 |
 |---------|--------------|
 | API 端点 | `docs/api-reference.md` + 使用该 API 的功能文档 |
+| 统一会话列表 / 布局 / 顶栏 / 双栏 | `docs/browse-and-navigate.md` + `docs/architecture.md` |
 | JSONL 解析 / sidecar / 缓存 | `docs/data-storage.md` |
-| 项目列表 / 会话列表 / 路由 | `docs/browse-and-navigate.md` |
+| 路由 | `docs/browse-and-navigate.md` |
 | 消息渲染 / 分页 | `docs/conversation-detail.md` |
 | 文件变更 Diff 视图 | `docs/diff-viewer.md` |
 | 搜索 | `docs/search.md` |

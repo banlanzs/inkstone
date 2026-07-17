@@ -227,9 +227,14 @@ window.Prompts = (function () {
     if (projectSpan) {
       (function (pid) {
         projectSpan.addEventListener('click', function () {
-          if (window.App && window.App.selectProject) {
-            window.App.selectProject(pid);
+          // Filter session list by project
+          var searchInput = document.getElementById('sessionSearchInput');
+          if (searchInput) {
+            searchInput.value = pid;
+            searchInput.dispatchEvent(new Event('input'));
           }
+          if (window.App) window.App.showView('welcome');
+          if (window.Router) window.Router.navigate('#/');
         });
       })(prompt.projectId);
     }
@@ -237,7 +242,8 @@ window.Prompts = (function () {
     if (sessionSpan) {
       (function (pid, sid) {
         sessionSpan.addEventListener('click', function () {
-          window.location.hash = '#/project/' + encodeURIComponent(pid) + '/session/' + encodeURIComponent(sid);
+          var source = pid && pid.startsWith('codex:') ? 'codex' : pid && pid.startsWith('opencode:') ? 'opencode' : 'claude';
+          window.location.hash = '#/session/' + encodeURIComponent(source) + '/' + encodeURIComponent(pid) + '/' + encodeURIComponent(sid);
         });
       })(prompt.projectId, prompt.sessionId);
     }

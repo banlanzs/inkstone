@@ -2,122 +2,109 @@
 
 ## 概述
 
-用户通过项目列表、会话列表、时间分组、分支筛选和 URL 路由来定位并打开目标会话。
+用户通过顶部导航栏、左侧统一会话列表（跨数据源）、源筛选、列表内搜索和 URL 路由来定位并打开目标会话。右侧详情面板展示欢迎页、对话详情、统计、时间线或 Prompt Library。
 
 ## 关联功能
 
 - [搜索](search.md) - 搜索结果点击后跳转到会话详情
-- [对话详情](conversation-detail.md) - 点击会话卡片进入对话详情
-- [会话管理](session-management.md) - 收藏状态影响列表排序（Pinned 分组置顶）
-- [统计面板](stats.md) - 通过侧边栏按钮或 URL 路由进入统计页
+- [对话详情](conversation-detail.md) - 点击会话卡片在右侧面板打开对话详情
+- [会话管理](session-management.md) - 收藏状态影响列表排序（收藏置顶）
+- [统计面板](stats.md) - 通过顶部导航按钮或 URL 路由进入统计页
 - [数据存储](data-storage.md) - 会话元数据的来源（JSONL + sidecar）
-- [API 参考](api-reference.md) - 项目列表和会话列表的 API 端点
-- [技术架构](architecture.md) - 路由和视图切换的整体设计
+- [API 参考](api-reference.md) - 统一会话列表等 API 端点
+- [技术架构](architecture.md) - 路由和双栏布局的整体设计
 
 ## 功能细节
 
+### 整体布局
+
+采用**顶部导航 + 双栏 Master-Detail** 布局：
+
+| 区域 | DOM ID | 说明 |
+|------|--------|------|
+| 顶部导航 | `#topNav` | 品牌名、全局搜索、Prompts、Stats、Timeline、主题切换 |
+| 主容器 | `#mainContainer` | 容纳左右双栏 |
+| 左侧会话面板 | `#sessionPanel` | 统一会话列表 + 搜索 + 源筛选 |
+| 分隔条 | `#splitter` | 可拖拽调整左侧宽度 |
+| 右侧详情面板 | `#detailPanel` | 内嵌多个 `.detail-view`（欢迎 / 对话 / 统计 / 时间线 / Prompts） |
+
+旧架构的 `#sidebar`（目录树）、独立 `#sessionListView` 已移除；不再先选项目再看会话列表。
+
 ### 返回首页
 
-点击侧边栏顶部的 "Claude Code" 或 "History Viewer" 文字可返回 Welcome 首页（`#/`），同时清除当前项目/会话选中状态和所有 sidebar 按钮高亮。
+点击顶部导航品牌名（`#homeBtn`，文案 "CLI History Hub"）可返回 Welcome 首页（`#/`），清除当前选中会话，并取消所有 `.nav-btn` 高亮。
 
 **涉及的代码：**
-- `index.html`：`#homeBtn`（h1）+ `#homeBtnSub`（p），class `home-link`
-- `app.js:bindEvents()` 中 `goHome()` 函数
-- `style.css`：`.home-link` hover 透明度效果
+- `index.html`：`#homeBtn`（`.brand`）
+- `app.js`：`goHome()`
+- `style.css`：`#topNav` / `.brand` 相关样式
 
-### 项目列表
+### 统一会话列表
 
-侧边栏以**目录树**形式展示所有包含会话的项目，按项目路径（`proj.name`）逐段拆分构建成类似文件资源管理器的层级结构。
+左侧面板通过 `GET /api/sessions` 一次拉取跨 Claude / Codex / OpenCode（含 WSL Claude）的全部会话，存入 `state.allSessions`，再经筛选后渲染。
 
-**显示内容：**
-- 目录节点：折叠箭头 + 文件夹图标 + 目录名
-- 项目（叶子）节点：数据源彩色圆点（`.tree-source-dot`，claude=紫 / codex=绿 / opencode=蓝） + 项目名 + 会话数量徽章
-- 当前选中项目高亮
-- **同一路径多数据源**：若同一项目路径下同时存在多个 CLI 的会话（如既用过 Claude Code 又用过 Codex），该叶子会渲染**多行**，每行一个数据源（各带自己的圆点、会话数和来源标签 `.tree-source-label`），分别可点击。`buildPathTree()` 的叶子节点用 `projects` 数组承载多个同路径项目，避免后插入的项目被丢弃
+**会话卡片包含：**
+- **收藏星标**：`.session-star`（收藏为空心/实心星）
+- **标题**：`.session-name`（后端 `title` 字段，即 smart displayName）
+- **CLI 来源标签**：`.session-source`，文案来自 `SOURCE_LABELS`（Claude Code / Codex / OpenCode / Gemini）
+- **项目路径**：`.session-project`，`projectDir` 的短路径（`shortProjectPath()`），hover 显示完整路径
+- **相对时间**：`.session-time`（`lastActiveAt` / `createdAt` 的相对时间）
+- **标签列表**：`.session-tags`（若有）
+- **选中态**：当前 `state.selectedSession` 匹配时卡片加 `.active`
 
-**目录折叠/收起：**
-- 点击目录节点头可折叠/展开其子节点
-- 折叠状态通过 `localStorage` 持久化（key: `treeDir_{path}`）
-- 涉及的代码：`app.js` 的 `buildPathTree()` / `renderTreeNode()` / `renderDirectoryNode()` / `renderProjectNode()`，`style.css` 的 `.tree-dir-wrapper.collapsed`、`.tree-source-dot` 样式
-- WSL 项目路径（`//wsl.localhost/{distro}/...`）在 `splitPath()` 中特殊处理，`//wsl.localhost` 作为首段
+**智能标题逻辑 (`smartTitle`)：**
+1. 有 `customName` → 直接用
+2. `displayName` / `title` 是通用词（hi/hello/test/untitled 等，或单词且 <= 6 字符）→ 尝试用 `firstPrompt`
+3. `firstPrompt` 超过 10 字符 → 截断到 80 字符显示
+4. 其他 → 用 `displayName`/`title`，兜底 "Untitled"
 
-**交互：**
-- 点击项目 → 加载会话列表 → URL 变为 `#/project/{pid}`
-- 会自动更新侧边栏高亮状态
+列表页卡片标题主要直接使用 API 返回的 `title`；`smartTitle` 仍用于详情头部等场景。
 
-### 侧边栏可拖拽调整宽度
+### 源筛选
 
-侧边栏和主内容区之间有一条可拖拽的分隔条（splitter），用户可以拖动调整侧边栏宽度。
+会话面板 header 中的 `#sourceFilter` 下拉框：
+
+| 选项 | 行为 |
+|------|------|
+| All Sources | 显示全部数据源 |
+| Claude | 仅 `source === 'claude'` |
+| Codex | 仅 `source === 'codex'` |
+| OpenCode | 仅 `source === 'opencode'` |
+
+选择后调用 `applyFilters()` 重新渲染列表，并更新 `#sessionCount` 徽章。
+
+### 列表内搜索
+
+`#sessionSearchInput` 实时过滤 `state.allSessions`（本地元数据匹配，无防抖 API 二次搜索）。
+
+**搜索范围：** `title` + `projectDir` + `sessionId` + `tags`（`indexOf` 大小写不敏感）
+
+源筛选与文本搜索可叠加。
+
+### 左侧面板可拖拽调整宽度
+
+`#sessionPanel` 与 `#detailPanel` 之间有 `#splitter`，用户可拖动调整会话列表宽度。
 
 **行为：**
 - 鼠标悬停分隔条时变蓝色高亮，光标变为 `col-resize`
-- 拖拽范围限制在 180px ~ 500px
-- 宽度自动保存到 `localStorage`（key: `sidebarWidth`），下次打开自动恢复
+- 宽度保存到 `localStorage`（key: `sessionPanelWidth`），下次打开自动恢复
 
 **涉及的代码：**
 | 位置 | 文件 | 说明 |
 |------|------|------|
-| 前端 | public/index.html | `#splitter` div（sidebar 和 content 之间） |
-| 前端 | public/app.js:initSplitter() | 拖拽逻辑 + localStorage 持久化 |
-| 前端 | public/style.css | `.splitter` 样式（宽度、光标、hover/dragging 状态） |
-
-### 会话列表
-
-展示选中项目的所有会话，支持时间分组和筛选。
-
-**会话卡片包含：**
-- **标题**（智能标题逻辑，见下文）：`.session-title`，`font-weight: 600`，`font-size: 15px`，`margin-bottom: 12px`
-- **副标题**（firstPrompt 预览，仅当与标题不同时显示）：`.session-subtitle`，`color: var(--text-secondary)`，`font-size: 12px`，`opacity: 0.85`
-- **元信息行**：CLI 来源标签、修改时间、消息数、git 分支（`.session-meta`，增加顶部间距）
-- **CLI 来源标签**：`.session-source`，药丸样式带数据源彩色圆点，文案来自 `SOURCE_LABELS`（Claude Code / Codex / OpenCode / Gemini）。取值为当前所选项目的 `source`（同一项目下所有会话同源），在 `loadSessions()` 时存入 `state.currentProjectSource`
-- **Session ID**：`.session-id`，等宽字体显示后 8 位短哈希（如 `#217ab29f`），右对齐低透明度，hover 变亮，点击复制完整 session ID 到剪贴板（`stopPropagation` 不触发卡片跳转）
-- **标签列表**：`.session-tags`
-- **收藏星标**：`.session-star`（仅收藏的会话在标题左侧显示）
-
-**智能标题逻辑 (`smartTitle`)：**
-1. 有 `customName` → 直接用
-2. `displayName` 是通用词（hi/hello/test/untitled 等，或单词且 <= 6 字符）→ 尝试用 `firstPrompt`
-3. `firstPrompt` 超过 10 字符 → 截断到 80 字符显示
-4. 其他 → 用 `displayName`，兜底 "Untitled"
+| 前端 | public/index.html | `#splitter`（`#sessionPanel` 与 `#detailPanel` 之间） |
+| 前端 | public/app.js | `initSplitter()` 拖拽逻辑 + localStorage 持久化 |
+| 前端 | public/style.css | `.splitter` 样式 |
 
 ### 时间分组
 
-会话按修改时间自动分组显示：
-
-| 分组名 | 条件 |
-|--------|------|
-| Pinned | `isFavorite === true` 的会话（始终置顶） |
-| Today | 今天 |
-| Yesterday | 昨天 |
-| This Week | 2-6 天前 |
-| This Month | 7-29 天前 |
-| Earlier | 30 天及更早 |
-
-**实现：** `getTimeGroup()` 函数将日期转为分组名，比较的是日历日期（不含时间），空分组不渲染。
+后端 `GET /api/sessions` 已按收藏优先、再按 `lastActiveAt` 降序排序。前端列表当前为**扁平列表**渲染（不再按 Today/Yesterday 等时间分组展示）。收藏会话仍带星标，后端排序保证收藏靠前。
 
 ### Prompts 按钮
 
-会话列表 header 区域有一个 Prompts 按钮，点击后跳转到 Prompt Library 视图，自动筛选当前项目的所有用户 Prompt。
-
-### 分支筛选
-
-会话列表头部的下拉框，可按 git 分支过滤会话。
-
-**实现：**
-1. 从当前项目的所有会话中收集唯一的 `gitBranch` 值
-2. 按字母排序填充到 `<select>` 中
-3. 选择分支后调用 `applyFilters()` 重新渲染列表
-4. "All Branches" 选项清除筛选
-
-### 列表内搜索
-
-会话列表头部的文本输入框，实时过滤会话。支持两级搜索：本地元数据匹配 + 异步消息内容搜索。
-
-**搜索范围：**
-1. **即时匹配（本地）：** `displayName` + `firstPrompt` + `customName` + `tags`
-2. **延迟匹配（API）：** 调用 `/api/search` 搜索会话消息正文内容，将命中的 session 补充进结果
-
-**实现：** 输入时触发 `input` 事件 → `applyFilters()` → 先做本地元数据 `indexOf` 匹配并立即渲染，同时 300ms 防抖后异步调用 `/api/search`，将内容匹配到的 session 合并去重后重新渲染。分支筛选和文本搜索可叠加。用 `_filterSearchVersion` 版本号防止过期的异步结果覆盖新的搜索。
+顶部导航 `#promptsBtn` 与对话头部 `#sessionPromptsBtn`：
+- 顶栏：进入全局 Prompt Library 视图
+- 对话头部：Toggle 模式，仅显示当前会话的 USER 消息
 
 ### URL 路由
 
@@ -125,19 +112,24 @@
 
 | 路由 | 视图 |
 |------|------|
-| `#/` | 欢迎页 |
-| `#/project/{pid}` | 会话列表 |
-| `#/project/{pid}/session/{sid}` | 对话详情 |
+| `#/` | 欢迎页（右侧 `#welcomeView`） |
+| `#/session/{source}/{projectId}/{sessionId}` | 对话详情（右侧 `#chatView`） |
+| `#/project/{pid}/session/{sid}` | 旧格式，向后兼容解析为 session 路由（`source` 可缺省，默认 `claude`） |
 | `#/stats` | 统计面板（全部项目） |
 | `#/stats/{pid}` | 统计面板（特定项目） |
+| `#/timeline` | 时间线热力图 |
+| `#/prompts` | Prompt Library |
+| `#/prompts/project/{projectId}` | Prompt Library（按项目筛选） |
+| `#/prompts/session/{projectId}/{sessionId}` | Prompt Library（按会话筛选） |
 
 **路由机制：**
-- `Router.parseHash()` 解析 hash 为 `{ view, projectId, sessionId }`
+- `Router.parseHash()` 解析 hash 为 `{ view, source, projectId, sessionId }`
 - `Router.handleRoute()` 调用对应的 `App.*` 方法
 - `App` 的操作反过来调用 `Router.navigate()` 设置 hash
 - 用 `_routerDriven` 和 `_navigating` 双标志防止循环调用
+- 深链接时若 `allSessions` 中尚无匹配项，会构造最小 session 对象再 `openSession`
 
-**页面加载时：** 如果 URL 含有 hash，`Router.init()` 会解析并导航到对应视图。
+**页面加载时：** 先 `loadAllSessions()`，再由 `Router.init()` 解析 hash 并导航。
 
 ### 数据刷新
 
@@ -145,25 +137,25 @@
 
 **自动刷新：** 利用浏览器的 `visibilitychange` 事件，当用户从其他标签页切回 Viewer 时，自动重新请求当前视图的数据。零轮询、零 WebSocket。
 
-**手动刷新：** 会话列表和对话详情头部各有一个刷新按钮（&#8635;），点击重新加载当前视图数据。
+**手动刷新：** 左侧会话面板 header 有刷新按钮（`#refreshSessionsBtn`），对话详情头部有 `#refreshChatBtn`。
 
 ## 涉及的代码
 
-| 位置 | 文件 | 关键函数/行号 |
-|------|------|--------------|
-| 前端 | public/app.js:226-258 | `loadProjects()`, `renderProjectList()` |
-| 前端 | public/app.js:264-313 | `selectProject()`, `loadSessions()` |
-| 前端 | public/app.js:319-339 | `populateBranchFilter()` |
-| 前端 | public/app.js:345-396 | `applyFilters()`, `_filterSearchTimer`, `_filterSearchVersion` |
-| 前端 | public/app.js:388-508 | `renderSessionList()`, `renderTimeGroup()`, `createSessionCard()` |
-| 前端 | public/app.js:159-221 | `GENERIC_NAMES`, `smartTitle()`, `getTimeGroup()`, `TIME_GROUP_ORDER` |
-| 前端 | public/app.js | `refreshCurrentView()`, `setupVisibilityRefresh()` |
+| 位置 | 文件 | 关键函数 |
+|------|------|----------|
+| 前端 | public/app.js | `loadAllSessions()`, `applyFilters()`, `renderSessionList()`, `createSessionCard()` |
+| 前端 | public/app.js | `smartTitle()`, `SOURCE_LABELS`, `formatRelativeTime()`, `shortProjectPath()` |
+| 前端 | public/app.js | `openSession()`, `goHome()`, `showView()`, `VIEW_IDS` |
+| 前端 | public/app.js | `refreshCurrentView()`, `setupVisibilityRefresh()`, `initSplitter()` |
 | 前端 | public/modules/router.js | `Router` 模块全部 |
-| 后端 | server.js:354-380 | `GET /api/projects` |
-| 后端 | server.js:385-394 | `GET /api/projects/:pid/sessions-full` |
+| 前端 | public/index.html | `#topNav`, `#mainContainer`, `#sessionPanel`, `#splitter`, `#detailPanel` |
+| 后端 | server.js | `GET /api/sessions` |
+| 后端 | server.js | `GET /api/projects`（仍保留，供统计等场景） |
+| 后端 | server.js | `GET /api/projects/:pid/sessions-full`（仍保留） |
 
 ## API 接口
 
+- `GET /api/sessions` → [API 参考](api-reference.md#sessions)
 - `GET /api/projects` → [API 参考](api-reference.md#projects)
 - `GET /api/projects/:pid/sessions-full` → [API 参考](api-reference.md#sessions-full)
 
@@ -171,30 +163,29 @@
 
 ### 如果要修改会话列表排序
 
-1. 排序逻辑在 `server.js:187`（后端按 `modified` 降序）
-2. 前端收藏置顶在 `app.js:399-418`（先分 pinned/rest，再按时间分组）
-3. 如果要加新的排序维度，需后端传递字段 + 前端分组逻辑
+1. 排序逻辑在后端 `GET /api/sessions`（收藏优先，再按 `lastActiveAt` 降序）
+2. 前端目前按 API 返回顺序扁平渲染；若要再分组，在 `renderSessionList()` 中处理
 
 ### 如果要增加新的时间分组
 
-1. 修改 `app.js` 的 `getTimeGroup()` 函数添加新的判断条件
-2. 在 `TIME_GROUP_ORDER` 数组中添加新分组名（决定显示顺序）
+1. 当前列表为扁平渲染；若恢复分组，可在 `app.js` 增加 `getTimeGroup()` 与分组渲染
+2. 在分组顺序数组中添加新分组名
 
 ### 如果要增加新的路由
 
 1. 修改 `router.js` 的 `parseHash()` 添加新的 segment 解析
 2. 修改 `handleRoute()` 添加新的 case 处理
 3. 在 `app.js` 的 `VIEW_IDS` 中添加新视图映射
-4. 在 `index.html` 中添加对应的 `<div class="view">` 容器
+4. 在 `index.html` 的 `#detailPanel` 中添加对应的 `<div class="detail-view">` 容器
 
-### 如果要改项目列表显示
+### 如果要改会话列表显示
 
-1. 修改 `server.js` 的 `GET /api/projects` 返回更多字段
-2. 修改 `app.js` 的 `renderProjectList()` 渲染新内容
+1. 修改 `server.js` 的 `GET /api/sessions` 返回更多字段
+2. 修改 `app.js` 的 `createSessionCard()` 渲染新内容
 
 ## 已知问题 / TODO
 
-- [ ] 项目列表没有搜索/筛选功能
+- [ ] 会话列表不支持按项目树分组浏览（旧目录树已移除）
 - [ ] 会话列表不支持多选操作
 - [ ] 路由不支持 query 参数（如保持筛选状态）
-- [ ] 时间分组的判断基于浏览器本地时间
+- [ ] 相对时间基于浏览器本地时间

@@ -60,12 +60,10 @@ window.Stats = (function () {
         var App = window.App;
         if (!App) return;
         // Determine which view to return to based on current state
-        if (App.state.currentSessionId) {
+        if (App.state.selectedSession) {
           App.showView('chat');
-          if (window.Router) window.Router.navigate('#/project/' + encodeURIComponent(App.state.currentProjectId) + '/session/' + encodeURIComponent(App.state.currentSessionId));
-        } else if (App.state.currentProjectId) {
-          App.showView('sessions');
-          if (window.Router) window.Router.navigate('#/project/' + encodeURIComponent(App.state.currentProjectId));
+          var s = App.state.selectedSession;
+          if (window.Router) window.Router.navigate('#/session/' + encodeURIComponent(s.source) + '/' + encodeURIComponent(s.projectId) + '/' + encodeURIComponent(s.sessionId));
         } else {
           App.showView('welcome');
           if (window.Router) window.Router.navigate('#/');
@@ -403,10 +401,17 @@ window.Stats = (function () {
       row.addEventListener('click', function() {
         var pId = row.getAttribute('data-project');
         if (pId) {
-          if (window.App && typeof window.App.selectProject === 'function') {
-            window.App.selectProject(pId);
-          } else {
-            window.location.hash = '#/project/' + encodeURIComponent(pId);
+          // Filter session list by project in dual-panel layout
+          if (window.App && window.App.state) {
+            // Set search to project id prefix so list filters
+            var searchInput = document.getElementById('sessionSearchInput');
+            if (searchInput) {
+              searchInput.value = pId;
+              // Trigger filter
+              searchInput.dispatchEvent(new Event('input'));
+            }
+            window.App.showView('welcome');
+            if (window.Router) window.Router.navigate('#/');
           }
         }
       });

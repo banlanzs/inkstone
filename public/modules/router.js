@@ -2,12 +2,14 @@
  * router.js - Hash-based URL routing for CLI History Hub
  *
  * Route format:
- *   #/                                  -> welcome view
- *   #/project/{projectId}               -> session list
- *   #/project/{projectId}/session/{id}  -> chat detail
- *   #/timeline                           -> timeline heatmap
- *   #/stats                             -> stats (all projects)
- *   #/stats/{projectId}                 -> stats (specific project)
+ *   #/                                                    -> welcome view
+ *   #/session/{source}/{projectId}/{sessionId}            -> chat detail
+ *   #/timeline                                            -> timeline heatmap
+ *   #/stats                                               -> stats (all projects)
+ *   #/stats/{projectId}                                   -> stats (specific project)
+ *   #/prompts                                             -> prompts library
+ *   #/prompts/project/{projectId}                         -> prompts filtered by project
+ *   #/prompts/session/{projectId}/{sessionId}             -> prompts filtered by session
  */
 
 window.Router = (function () {
@@ -17,8 +19,8 @@ window.Router = (function () {
 
   /**
    * Parse a hash string into a structured route object.
-   * @param {string} hash - e.g. "#/project/abc/session/xyz"
-   * @returns {{ view: string, projectId: string|null, sessionId: string|null }}
+   * @param {string} hash - e.g. "#/session/claude/projId/sessId"
+   * @returns {{ view: string, source: string|null, projectId: string|null, sessionId: string|null }}
    */
   function parseHash(hash) {
     // Strip leading '#' and optional leading '/'
@@ -27,19 +29,20 @@ window.Router = (function () {
 
     // Default: welcome
     if (segments.length === 0) {
-      return { view: 'welcome', projectId: null, sessionId: null };
+      return { view: 'welcome', source: null, projectId: null, sessionId: null };
     }
 
     // #/timeline
     if (segments[0] === 'timeline') {
-      return { view: 'timeline', projectId: null, sessionId: null };
+      return { view: 'timeline', source: null, projectId: null, sessionId: null };
     }
 
     // #/stats  or  #/stats/{projectId}
     if (segments[0] === 'stats') {
       return {
         view: 'stats',
-        projectId: segments[1] || null,
+        source: null,
+        projectId: segments[1] ? decodeURIComponent(segments[1]) : null,
         sessionId: null,
       };
     }
@@ -47,80 +50,88 @@ window.Router = (function () {
     // #/prompts  or  #/prompts/project/{projectId}  or  #/prompts/session/{projectId}/{sessionId}
     if (segments[0] === 'prompts') {
       if (segments[1] === 'project' && segments[2]) {
-        return { view: 'prompts', projectId: decodeURIComponent(segments[2]), sessionId: null };
+        return { view: 'prompts', source: null, projectId: decodeURIComponent(segments[2]), sessionId: null };
       }
       if (segments[1] === 'session' && segments[2] && segments[3]) {
-        return { view: 'prompts', projectId: decodeURIComponent(segments[2]), sessionId: decodeURIComponent(segments[3]) };
+        return { view: 'prompts', source: null, projectId: decodeURIComponent(segments[2]), sessionId: decodeURIComponent(segments[3]) };
       }
-      return { view: 'prompts', projectId: null, sessionId: null };
+      return { view: 'prompts', source: null, projectId: null, sessionId: null };
     }
 
-    // #/project/{projectId}  or  #/project/{projectId}/session/{sessionId}
-    if (segments[0] === 'project' && segments[1]) {
-      const projectId = decodeURIComponent(segments[1]);
-      if (segments[2] === 'session' && segments[3]) {
-        const sessionId = decodeURIComponent(segments[3]);
-        return { view: 'session', projectId, sessionId };
-      }
-      return { view: 'project', projectId, sessionId: null };
+    // #/session/{source}/{projectId}/{sessionId}
+    if (segments[0] === 'session' && segments[1] && segments[2] && segments[3]) {
+      return {
+        view: 'session',
+        source: decodeURIComponent(segments[1]),
+        projectId: decodeURIComponent(segments[2]),
+        sessionId: decodeURIComponent(segments[3]),
+      };
+    }
+
+    // Legacy: #/project/{projectId}/session/{sessionId} (backwards compat)
+    if (segments[0] === 'project' && segments[1] && segments[2] === 'session' && segments[3]) {
+      return {
+        view: 'session',
+        source: null,
+        projectId: decodeURIComponent(segments[1]),
+        sessionId: decodeURIComponent(segments[3]),
+      };
     }
 
     // Unknown route -> welcome
-    return { view: 'welcome', projectId: null, sessionId: null };
+    return { view: 'welcome', source: null, projectId: null, sessionId: null };
   }
 
   /**
    * Handle a route change by delegating to the appropriate App method.
-   * @param {object} route - parsed route from parseHash
    */
   async function handleRoute(route) {
     const App = window.App;
     if (!App) return;
 
-    // Set flag so App methods don't call Router.navigate back (prevents loop)
     App._routerDriven = true;
     try {
-      switch (route.view) {
-        case 'welcome':
-          App.showView('welcome');
-          break;
-
-        case 'project':
-          await App.selectProject(route.projectId);
-          break;
-
-        case 'session':
-          await App.selectProject(route.projectId);
-          await App.openSession(route.sessionId);
-          break;
-
-        case 'timeline':
-          if (window.Timeline && window.Timeline.show) {
-            window.Timeline.show();
-          } else {
-            App.showView('timeline');
-          }
-          break;
-
-        case 'stats':
-          if (window.Stats && window.Stats.show) {
-            window.Stats.show(route.projectId || undefined);
-          } else {
-            App.showView('stats');
-          }
-          break;
-
-        case 'prompts':
-          if (window.Prompts && window.Prompts.activate) {
-            window.Prompts.activate(route.projectId || '', route.sessionId || '');
-          } else {
-            App.showView('prompts');
-          }
-          break;
-
-        default:
-          App.showView('welcome');
-          break;
+      if (route.view === 'welcome') {
+        App.showView('welcome');
+      } else if (route.view === 'session' && route.projectId && route.sessionId) {
+        // Find session in loaded list, or construct minimal object for deep-link
+        let session = null;
+        if (App.state && App.state.allSessions) {
+          session = App.state.allSessions.find(function (s) {
+            return s.sessionId === route.sessionId &&
+              s.projectId === route.projectId &&
+              (!route.source || s.source === route.source);
+          });
+        }
+        if (!session) {
+          session = {
+            sessionId: route.sessionId,
+            projectId: route.projectId,
+            source: route.source || 'claude',
+            title: route.sessionId.slice(0, 8),
+          };
+        }
+        await App.openSession(session);
+      } else if (route.view === 'stats') {
+        if (window.Stats && window.Stats.show) {
+          window.Stats.show(route.projectId || undefined);
+        } else {
+          App.showView('stats');
+        }
+      } else if (route.view === 'timeline') {
+        if (window.Timeline && window.Timeline.show) {
+          window.Timeline.show();
+        } else {
+          App.showView('timeline');
+        }
+      } else if (route.view === 'prompts') {
+        if (window.Prompts && window.Prompts.activate) {
+          window.Prompts.activate(route.projectId || '', route.sessionId || '');
+        } else {
+          App.showView('prompts');
+        }
+      } else {
+        App.showView('welcome');
       }
     } finally {
       App._routerDriven = false;
@@ -156,7 +167,7 @@ window.Router = (function () {
   /**
    * Programmatically navigate to a route. Sets the hash but prevents the
    * hashchange handler from double-triggering by using the _navigating flag.
-   * @param {string} route - e.g. "#/project/abc/session/xyz"
+   * @param {string} route - e.g. "#/session/claude/projId/sessId"
    */
   function navigate(route) {
     _navigating = true;
@@ -165,7 +176,6 @@ window.Router = (function () {
 
   /**
    * Return the current parsed route.
-   * @returns {{ view: string, projectId: string|null, sessionId: string|null }}
    */
   function getCurrentRoute() {
     return parseHash(window.location.hash);

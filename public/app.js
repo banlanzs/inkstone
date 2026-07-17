@@ -1,7 +1,8 @@
 /**
  * CLI History Hub - Main Application
  *
- * Orchestrates modules: Router, Search, ChatView, Stats, Features
+ * Dual-panel Master-Detail layout: left = unified session list,
+ * right = chat detail / stats / timeline / prompts.
  * Exposes window.App for module interop.
  */
 (function () {
@@ -11,14 +12,17 @@
   // Application state
   // =========================================================================
   const state = {
-    currentProjectId: null,
-    currentProjectSource: 'claude',
-    currentSessionId: null,
-    projects: [],
-    sessions: [],
-    filteredSessions: [],
+    allSessions: [],          // all sessions across all data sources
+    filteredSessions: [],     // after search + source filter
+    selectedSession: null,    // currently selected session object
     currentMessages: [],
     currentSessionMeta: {},
+    activeSearchKeyword: null,
+    // Batch mode
+    batchMode: false,
+    selectedSessionKeys: new Set(),  // Set of "source:projectId:sessionId"
+    // View mode
+    listViewMode: localStorage.getItem('sessionListViewMode') || 'flat', // 'flat' | 'grouped'
   };
 
   // 数据源 -> 会话卡片上展示的 CLI 标签文案
@@ -36,51 +40,50 @@
   const dom = {};
 
   function cacheDom() {
-    dom.projectList = $('#projectList');
     dom.welcomeView = $('#welcomeView');
-    dom.sessionListView = $('#sessionListView');
     dom.chatView = $('#chatView');
     dom.statsView = $('#statsView');
-    dom.sessionListTitle = $('#sessionListTitle');
-    dom.sessionCount = $('#sessionCount');
-    dom.branchFilter = $('#branchFilter');
-    dom.sessionSearchInput = $('#sessionSearchInput');
+    dom.timelineView = $('#timelineView');
+    dom.promptsView = $('#promptsView');
     dom.sessionList = $('#sessionList');
+    dom.sessionSearchInput = $('#sessionSearchInput');
+    dom.sourceFilter = $('#sourceFilter');
+    dom.sessionCount = $('#sessionCount');
+    dom.refreshSessionsBtn = $('#refreshSessionsBtn');
     dom.chatTitle = $('#chatTitle');
     dom.chatMeta = $('#chatMeta');
     dom.chatTags = $('#chatTags');
     dom.chatMessages = $('#chatMessages');
     dom.messagesContainer = $('#messagesContainer');
-    dom.backBtn = $('#backBtn');
     dom.renameBtn = $('#renameBtn');
     dom.tagBtn = $('#tagBtn');
     dom.exportBtn = $('#exportBtn');
     dom.favoriteBtn = $('#favoriteBtn');
     dom.globalSearchBtn = $('#globalSearchBtn');
     dom.promptsBtn = $('#promptsBtn');
-    dom.projectPromptsBtn = $('#projectPromptsBtn');
     dom.sessionPromptsBtn = $('#sessionPromptsBtn');
     dom.statsBtn = $('#statsBtn');
-    dom.statsBackBtn = $('#statsBackBtn');
     dom.timelineBtn = $('#timelineBtn');
-    dom.timelineBackBtn = $('#timelineBackBtn');
-    dom.refreshSessionsBtn = $('#refreshSessionsBtn');
     dom.resumeBtn = $('#resumeBtn');
     dom.copyCommandBtn = $('#copyCommandBtn');
-    dom.exportProjectBtn = $('#exportProjectBtn');
     dom.refreshChatBtn = $('#refreshChatBtn');
     dom.hideToolOnlyBtn = $('#hideToolOnlyBtn');
     dom.toast = $('#toast');
     dom.themeToggleBtn = $('#themeToggleBtn');
+    dom.homeBtn = $('#homeBtn');
+    dom.batchModeBtn = $('#batchModeBtn');
+    dom.groupToggleBtn = $('#groupToggleBtn');
+    dom.batchToolbar = $('#batchToolbar');
+    dom.batchSelectAllBtn = $('#batchSelectAllBtn');
+    dom.batchDeleteBtn = $('#batchDeleteBtn');
+    dom.batchSelectedCount = $('#batchSelectedCount');
+    dom.batchExitBtn = $('#batchExitBtn');
   }
 
   // =========================================================================
   // Helper utilities
   // =========================================================================
 
-  /**
-   * Fetch wrapper that returns parsed JSON. Throws on non-ok responses.
-   */
   async function api(path, options) {
     const url = path.startsWith('/') ? path : '/' + path;
     const resp = await fetch(url, options);
@@ -95,18 +98,12 @@
     return resp.json();
   }
 
-  /**
-   * Escape HTML to prevent XSS in user-provided content.
-   */
   function escapeHtml(str) {
     if (!str) return '';
     const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
     return String(str).replace(/[&<>"']/g, (ch) => map[ch]);
   }
 
-  /**
-   * Format an ISO date string to zh-CN locale YYYY/MM/DD.
-   */
   function formatDate(dateStr) {
     if (!dateStr) return '';
     const d = new Date(dateStr);
@@ -117,9 +114,6 @@
     return yyyy + '/' + mm + '/' + dd;
   }
 
-  /**
-   * Format an ISO date string to MM/DD HH:mm.
-   */
   function formatTime(dateStr) {
     if (!dateStr) return '';
     const d = new Date(dateStr);
@@ -131,22 +125,38 @@
     return mm + '/' + dd + ' ' + hh + ':' + min;
   }
 
+  /**
+   * Format a timestamp as relative time (e.g. "5 分钟前", "3 天前").
+   */
+  function formatRelativeTime(value) {
+    if (!value) return '';
+    const ts = typeof value === 'number' ? value : new Date(value).getTime();
+    if (isNaN(ts)) return '';
+    const now = Date.now();
+    const diff = now - ts;
+    const minutes = Math.floor(diff / 60000);
+    const hours = Math.floor(diff / 3600000);
+    const days = Math.floor(diff / 86400000);
+
+    if (minutes < 1) return '刚刚';
+    if (minutes < 60) return minutes + ' 分钟前';
+    if (hours < 24) return hours + ' 小时前';
+    if (days < 7) return days + ' 天前';
+    return formatDate(value);
+  }
+
   // =========================================================================
   // View management
   // =========================================================================
 
   const VIEW_IDS = {
     welcome: 'welcomeView',
-    sessions: 'sessionListView',
     chat: 'chatView',
     stats: 'statsView',
     timeline: 'timelineView',
     prompts: 'promptsView',
   };
 
-  /**
-   * Show one view, hide the others.
-   */
   function showView(name) {
     for (const key of Object.keys(VIEW_IDS)) {
       const el = document.getElementById(VIEW_IDS[key]);
@@ -168,7 +178,6 @@
     if (!dom.toast) return;
     dom.toast.textContent = message;
     dom.toast.classList.remove('hidden');
-    // Force reflow to restart animation
     void dom.toast.offsetWidth;
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(function () {
@@ -178,7 +187,7 @@
   }
 
   // =========================================================================
-  // Smart title logic (#10)
+  // Smart title logic
   // =========================================================================
 
   var GENERIC_NAMES = [
@@ -186,19 +195,13 @@
     'help', 'ok', 'yes', 'no', 'thanks', 'please', 'hola',
   ];
 
-  /**
-   * Determine the best display title for a session.
-   * If displayName is generic and firstPrompt provides better context, prefer that.
-   */
   function smartTitle(session) {
-    var displayName = session.displayName || '';
+    var displayName = session.displayName || session.title || '';
     var customName = session.customName || null;
     var firstPrompt = session.firstPrompt || '';
 
-    // If there is a customName, always prefer it
     if (customName) return customName;
 
-    // Check if displayName is generic
     var nameLower = displayName.trim().toLowerCase();
     var isGeneric =
       !nameLower ||
@@ -216,274 +219,15 @@
   }
 
   // =========================================================================
-  // Time grouping helpers (#1)
+  // Unified session list loading
   // =========================================================================
 
-  /**
-   * Determine which time group a date falls into relative to now.
-   */
-  function getTimeGroup(dateStr) {
-    if (!dateStr) return 'Earlier';
-
-    var now = new Date();
-    var d = new Date(dateStr);
-    if (isNaN(d.getTime())) return 'Earlier';
-
-    // Strip time to compare calendar dates
-    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    var target = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-    var diffMs = today.getTime() - target.getTime();
-    var diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-
-    if (diffDays === 0) return 'Today';
-    if (diffDays === 1) return 'Yesterday';
-    if (diffDays < 7) return 'This Week';
-    if (diffDays < 30) return 'This Month';
-    return 'Earlier';
-  }
-
-  var TIME_GROUP_ORDER = ['Today', 'Yesterday', 'This Week', 'This Month', 'Earlier'];
-
-  // =========================================================================
-  // Project list (#1)
-  // =========================================================================
-
-  async function loadProjects() {
+  async function loadAllSessions() {
     try {
-      var projects = await api('/api/projects');
-      state.projects = projects;
-      renderProjectList();
-    } catch (err) {
-      console.error('Failed to load projects:', err);
-      showToast('Failed to load projects');
-    }
-  }
-
-  function renderProjectList() {
-    if (!dom.projectList) return;
-    dom.projectList.innerHTML = '';
-
-    var tree = buildPathTree(state.projects);
-    var fragment = document.createDocumentFragment();
-    renderTreeNode(fragment, tree, 0);
-    dom.projectList.appendChild(fragment);
-  }
-
-  function buildPathTree(projects) {
-    var root = { children: [], isDir: true };
-
-    for (var i = 0; i < projects.length; i++) {
-      var proj = projects[i];
-      var fullPath = proj.name || '';
-      var parts = splitPath(fullPath);
-
-      var current = root;
-      var accumulated = '';
-      for (var j = 0; j < parts.length; j++) {
-        var part = parts[j];
-        accumulated = accumulated ? accumulated + '/' + part : part;
-        var isLeaf = (j === parts.length - 1);
-
-        // Find or create child directory
-        var child = null;
-        for (var k = 0; k < current.children.length; k++) {
-          if (current.children[k].name === part) {
-            child = current.children[k];
-            break;
-          }
-        }
-
-        if (!child) {
-          if (isLeaf) {
-            // Leaf = project node（同一路径可能有多个数据源的项目，用数组承载）
-            child = { name: part, path: accumulated, isDir: false, projects: [proj], children: [] };
-          } else {
-            // Directory node
-            child = { name: part, path: accumulated, isDir: true, children: [] };
-          }
-          current.children.push(child);
-        } else if (isLeaf) {
-          // 已存在同名节点：可能是目录，也可能是已挂载项目的叶子
-          if (child.isDir) {
-            // 目录同时也是某项目（edge case）：转为项目叶子，保留子节点
-            child.isDir = false;
-            child.projects = [proj];
-          } else if (child.projects && !child.projects.some(function (p) { return p.id === proj.id; })) {
-            // 同一路径下的另一个数据源项目（如 Claude + Codex），追加而非丢弃
-            child.projects.push(proj);
-          }
-        }
-
-        current = child;
-      }
-    }
-
-    // Sort: directories first, then by name
-    sortTree(root);
-    return root;
-  }
-
-  function splitPath(fullPath) {
-    // Handle WSL paths: //wsl.localhost/Ubuntu-22.04/...
-    if (fullPath.startsWith('//')) {
-      var rest = fullPath.substring(2); // remove leading //
-      var parts = rest.split('/').filter(Boolean);
-      // First part is 'wsl.localhost', combine with //
-      return ['//' + parts[0]].concat(parts.slice(1));
-    }
-    // Handle Windows paths: D:\Documents\... or D:/Documents/...
-    return fullPath.replace(/\\/g, '/').split('/').filter(Boolean);
-  }
-
-  function sortTree(node) {
-    if (!node.children || node.children.length === 0) return;
-    node.children.sort(function(a, b) {
-      // Directories first
-      if (a.isDir && !b.isDir) return -1;
-      if (!a.isDir && b.isDir) return 1;
-      return a.name.localeCompare(b.name);
-    });
-    for (var i = 0; i < node.children.length; i++) {
-      sortTree(node.children[i]);
-    }
-  }
-
-  function renderTreeNode(container, node, depth) {
-    var children = node.children || [];
-    for (var i = 0; i < children.length; i++) {
-      var child = children[i];
-      if (child.isDir) {
-        renderDirectoryNode(container, child, depth);
-      } else {
-        renderProjectNode(container, child, depth);
-      }
-    }
-  }
-
-  function renderDirectoryNode(container, node, depth) {
-    var wrapper = document.createElement('div');
-    wrapper.className = 'tree-dir-wrapper';
-
-    // Restore collapsed state
-    var storageKey = 'treeDir_' + node.path;
-    var isCollapsed = localStorage.getItem(storageKey) === 'true';
-
-    var header = document.createElement('div');
-    header.className = 'tree-dir-header';
-    header.style.paddingLeft = (8 + depth * 16) + 'px';
-    header.innerHTML =
-      '<span class="tree-arrow' + (isCollapsed ? ' collapsed' : '') + '">&#9660;</span>' +
-      '<span class="tree-icon">&#128193;</span>' +
-      '<span class="tree-dir-name">' + escapeHtml(node.name) + '</span>';
-
-    header.addEventListener('click', function() {
-      isCollapsed = !isCollapsed;
-      wrapper.classList.toggle('collapsed', isCollapsed);
-      header.querySelector('.tree-arrow').classList.toggle('collapsed', isCollapsed);
-      localStorage.setItem(storageKey, isCollapsed);
-    });
-
-    wrapper.appendChild(header);
-
-    var childrenContainer = document.createElement('div');
-    childrenContainer.className = 'tree-dir-children';
-    if (isCollapsed) {
-      wrapper.classList.add('collapsed');
-    }
-    renderTreeNode(childrenContainer, node, depth + 1);
-    wrapper.appendChild(childrenContainer);
-
-    container.appendChild(wrapper);
-  }
-
-  function renderProjectNode(container, node, depth) {
-    var projects = node.projects || (node.project ? [node.project] : []);
-    if (projects.length === 0) return;
-
-    // 同一路径下有多个数据源时，在项目名后附加来源标签以区分
-    var multiSource = projects.length > 1;
-
-    for (var i = 0; i < projects.length; i++) {
-      var proj = projects[i];
-      var item = document.createElement('div');
-      item.className = 'tree-project';
-      if (proj.id === state.currentProjectId) {
-        item.classList.add('active');
-      }
-      item.style.paddingLeft = (8 + depth * 16) + 'px';
-
-      var sourceClass = proj.source || 'claude';
-      var sourceLabel = SOURCE_LABELS[sourceClass] || sourceClass;
-      var nameHtml = escapeHtml(node.name);
-      if (multiSource) {
-        nameHtml += ' <span class="tree-source-label">' + escapeHtml(sourceLabel) + '</span>';
-      }
-
-      item.innerHTML =
-        '<span class="tree-source-dot ' + escapeHtml(sourceClass) + '"></span>' +
-        '<span class="tree-project-name">' + nameHtml + '</span>' +
-        '<span class="badge">' + escapeHtml(String(proj.sessionCount)) + '</span>';
-      item.title = multiSource ? (proj.name + ' (' + sourceLabel + ')') : proj.name;
-      item.dataset.id = proj.id;
-
-      (function (pid) {
-        item.addEventListener('click', function () { selectProject(pid); });
-      })(proj.id);
-
-      container.appendChild(item);
-    }
-  }
-
-  // =========================================================================
-  // Project selection & session loading
-  // =========================================================================
-
-  async function selectProject(projectId) {
-    state.currentProjectId = projectId;
-    state.currentSessionId = null;
-
-    // Update active state in sidebar
-    renderProjectList();
-
-    // Navigate via router (only if not already driven by router)
-    if (!window.App._routerDriven && window.Router && window.Router.navigate) {
-      window.Router.navigate('#/project/' + encodeURIComponent(projectId));
-    }
-
-    await loadSessions(projectId);
-    showView('sessions');
-  }
-
-  async function loadSessions(projectId) {
-    try {
-      var sessions = await api('/api/projects/' + encodeURIComponent(projectId) + '/sessions-full');
-      state.sessions = sessions;
-      state.filteredSessions = sessions;
-
-      // Update header
-      var project = null;
-      for (var i = 0; i < state.projects.length; i++) {
-        if (state.projects[i].id === projectId) { project = state.projects[i]; break; }
-      }
-      state.currentProjectSource = (project && project.source) || 'claude';
-      if (dom.sessionListTitle) {
-        dom.sessionListTitle.textContent = project ? (project.shortName || project.name) : projectId;
-      }
-
-      // Populate branch filter
-      populateBranchFilter(sessions);
-
-      // Reset search input
-      if (dom.sessionSearchInput) {
-        dom.sessionSearchInput.value = '';
-      }
-
-      // Reset branch filter
-      if (dom.branchFilter) {
-        dom.branchFilter.value = '';
-      }
-
+      var sessions = await api('/api/sessions');
+      state.allSessions = sessions;
       applyFilters();
+      showToast('Loaded ' + sessions.length + ' sessions');
     } catch (err) {
       console.error('Failed to load sessions:', err);
       showToast('Failed to load sessions');
@@ -491,57 +235,27 @@
   }
 
   // =========================================================================
-  // Branch filter (#3)
+  // Session search & source filter
   // =========================================================================
-
-  function populateBranchFilter(sessions) {
-    if (!dom.branchFilter) return;
-
-    // Collect unique branches
-    var branchSet = {};
-    for (var i = 0; i < sessions.length; i++) {
-      if (sessions[i].gitBranch) {
-        branchSet[sessions[i].gitBranch] = true;
-      }
-    }
-
-    // Reset options
-    dom.branchFilter.innerHTML = '<option value="">All Branches</option>';
-    var sorted = Object.keys(branchSet).sort();
-    for (var j = 0; j < sorted.length; j++) {
-      var opt = document.createElement('option');
-      opt.value = sorted[j];
-      opt.textContent = sorted[j];
-      dom.branchFilter.appendChild(opt);
-    }
-  }
-
-  // =========================================================================
-  // Session search & filter (#4)
-  // =========================================================================
-
-  var _filterSearchTimer = null;
-  var _filterSearchVersion = 0;
 
   function applyFilters() {
     var searchTerm = (dom.sessionSearchInput ? dom.sessionSearchInput.value : '').trim().toLowerCase();
-    var branchValue = dom.branchFilter ? dom.branchFilter.value : '';
+    var sourceValue = dom.sourceFilter ? dom.sourceFilter.value : 'all';
 
-    var filtered = state.sessions;
+    var filtered = state.allSessions;
 
-    // Branch filter
-    if (branchValue) {
-      filtered = filtered.filter(function (s) { return s.gitBranch === branchValue; });
+    // Source filter
+    if (sourceValue && sourceValue !== 'all') {
+      filtered = filtered.filter(function (s) { return s.source === sourceValue; });
     }
 
-    // Text search filter: match against displayName, firstPrompt, customName, tags
-    var localMatched = filtered;
+    // Text search filter: match against title, projectDir, sessionId, tags
     if (searchTerm) {
-      localMatched = filtered.filter(function (s) {
+      filtered = filtered.filter(function (s) {
         var parts = [
-          s.displayName || '',
-          s.firstPrompt || '',
-          s.customName || '',
+          s.title || '',
+          s.projectDir || '',
+          s.sessionId || '',
         ];
         if (s.tags && s.tags.length) {
           for (var i = 0; i < s.tags.length; i++) {
@@ -553,62 +267,18 @@
       });
     }
 
-    state.filteredSessions = localMatched;
+    state.filteredSessions = filtered;
 
     // Update session count badge
     if (dom.sessionCount) {
-      dom.sessionCount.textContent = localMatched.length;
+      dom.sessionCount.textContent = filtered.length + ' sessions';
     }
 
     renderSessionList();
-
-    // Also search message content via API (debounced)
-    if (searchTerm && state.currentProjectId) {
-      if (_filterSearchTimer) clearTimeout(_filterSearchTimer);
-      var version = ++_filterSearchVersion;
-      _filterSearchTimer = setTimeout(function () {
-        api('/api/search?q=' + encodeURIComponent(searchTerm) + '&project=' + encodeURIComponent(state.currentProjectId))
-          .then(function (data) {
-            if (version !== _filterSearchVersion) return;
-            var results = data && data.results ? data.results : data;
-            if (!results || !results.length) return;
-
-            // Collect sessionIds that matched via content search
-            var contentMatchIds = {};
-            for (var i = 0; i < results.length; i++) {
-              contentMatchIds[results[i].sessionId] = true;
-            }
-
-            // Find sessions in current list that matched content but not metadata
-            var localMatchedIds = {};
-            for (var j = 0; j < localMatched.length; j++) {
-              localMatchedIds[localMatched[j].sessionId] = true;
-            }
-
-            var extras = [];
-            for (var k = 0; k < filtered.length; k++) {
-              if (contentMatchIds[filtered[k].sessionId] && !localMatchedIds[filtered[k].sessionId]) {
-                extras.push(filtered[k]);
-              }
-            }
-
-            if (extras.length > 0) {
-              state.filteredSessions = localMatched.concat(extras);
-              if (dom.sessionCount) {
-                dom.sessionCount.textContent = state.filteredSessions.length;
-              }
-              renderSessionList();
-            }
-          })
-          .catch(function () { /* ignore search errors */ });
-      }, 300);
-    } else {
-      _filterSearchVersion++;
-    }
   }
 
   // =========================================================================
-  // Session list rendering with time grouping & favorites (#1, #6)
+  // Session list rendering
   // =========================================================================
 
   function renderSessionList() {
@@ -621,155 +291,349 @@
       return;
     }
 
-    // Separate favorited and non-favorited sessions (#6)
-    var pinned = [];
-    var rest = [];
-    for (var i = 0; i < sessions.length; i++) {
-      if (sessions[i].isFavorite) {
-        pinned.push(sessions[i]);
-      } else {
-        rest.push(sessions[i]);
+    if (state.listViewMode === 'grouped' && !state.batchMode) {
+      renderGroupedSessionList(sessions);
+    } else {
+      for (var i = 0; i < sessions.length; i++) {
+        var card = createSessionCard(sessions[i]);
+        dom.sessionList.appendChild(card);
       }
-    }
-
-    // Build time groups for the non-pinned sessions
-    var groups = {};
-    for (var g = 0; g < TIME_GROUP_ORDER.length; g++) {
-      groups[TIME_GROUP_ORDER[g]] = [];
-    }
-
-    for (var k = 0; k < rest.length; k++) {
-      var group = getTimeGroup(rest[k].modified);
-      if (!groups[group]) groups[group] = [];
-      groups[group].push(rest[k]);
-    }
-
-    // Render pinned group first (if any)
-    if (pinned.length > 0) {
-      renderTimeGroup(dom.sessionList, 'Pinned', pinned);
-    }
-
-    // Render each time group
-    for (var t = 0; t < TIME_GROUP_ORDER.length; t++) {
-      var groupName = TIME_GROUP_ORDER[t];
-      var groupSessions = groups[groupName];
-      if (!groupSessions || groupSessions.length === 0) continue;
-      renderTimeGroup(dom.sessionList, groupName, groupSessions);
     }
   }
 
-  function renderTimeGroup(container, groupName, sessions) {
-    var groupEl = document.createElement('div');
-    groupEl.className = 'time-group';
+  // === Grouped view: group sessions by provider then project directory ===
+  function renderGroupedSessionList(sessions) {
+    var groups = groupSessionsByProviderAndDirectory(sessions);
+    var fragment = document.createDocumentFragment();
 
-    var headerEl = document.createElement('div');
-    headerEl.className = 'time-group-header';
-    headerEl.textContent = groupName;
-    groupEl.appendChild(headerEl);
+    for (var g = 0; g < groups.length; g++) {
+      var providerGroup = groups[g];
+      var providerId = providerGroup.providerId;
+      var providerExpanded = isProviderGroupExpanded(providerId);
+      var providerLabel = SOURCE_LABELS[providerId] || providerId;
+
+      var providerEl = document.createElement('div');
+      providerEl.className = 'session-group provider-group' + (providerExpanded ? ' expanded' : ' collapsed');
+
+      var providerHeader = document.createElement('div');
+      providerHeader.className = 'session-group-header';
+      providerHeader.innerHTML =
+        '<span class="group-arrow' + (providerExpanded ? '' : ' collapsed') + '">&#9660;</span>' +
+        '<span class="group-icon ' + escapeHtml(providerId) + '"></span>' +
+        '<span class="group-label">' + escapeHtml(providerLabel) + '</span>' +
+        '<span class="group-count badge">' + providerGroup.sessions.length + '</span>';
+      (function (pid) {
+        providerHeader.addEventListener('click', function () { toggleProviderGroup(pid); });
+      })(providerId);
+      providerEl.appendChild(providerHeader);
+
+      if (providerExpanded) {
+        var dirContainer = document.createElement('div');
+        dirContainer.className = 'group-children';
+        for (var d = 0; d < providerGroup.directories.length; d++) {
+          var dirGroup = providerGroup.directories[d];
+          var dirKey = dirGroup.key;
+          var dirExpanded = isDirectoryGroupExpanded(dirKey);
+          var dirLabel = dirGroup.label;
+
+          var dirEl = document.createElement('div');
+          dirEl.className = 'session-group directory-group' + (dirExpanded ? ' expanded' : ' collapsed');
+
+          var dirHeader = document.createElement('div');
+          dirHeader.className = 'session-group-header directory-header';
+          dirHeader.innerHTML =
+            '<span class="group-arrow' + (dirExpanded ? '' : ' collapsed') + '">&#9660;</span>' +
+            '<span class="group-icon">&#128193;</span>' +
+            '<span class="group-label" title="' + escapeHtml(dirGroup.projectDir || '') + '">' + escapeHtml(dirLabel) + '</span>' +
+            '<span class="group-count badge">' + dirGroup.sessions.length + '</span>';
+          (function (dk) {
+            dirHeader.addEventListener('click', function () { toggleDirectoryGroup(dk); });
+          })(dirKey);
+          dirEl.appendChild(dirHeader);
+
+          if (dirExpanded) {
+            var sessionContainer = document.createElement('div');
+            sessionContainer.className = 'group-children';
+            for (var s = 0; s < dirGroup.sessions.length; s++) {
+              sessionContainer.appendChild(createSessionCard(dirGroup.sessions[s]));
+            }
+            dirEl.appendChild(sessionContainer);
+          }
+          dirContainer.appendChild(dirEl);
+        }
+        providerEl.appendChild(dirContainer);
+      }
+      fragment.appendChild(providerEl);
+    }
+    dom.sessionList.appendChild(fragment);
+  }
+
+  function groupSessionsByProviderAndDirectory(sessions) {
+    var providerGroups = [];
+    var providerMap = {};
+    var dirMaps = {};
 
     for (var i = 0; i < sessions.length; i++) {
-      var card = createSessionCard(sessions[i]);
-      groupEl.appendChild(card);
-    }
+      var session = sessions[i];
+      var providerId = session.source || 'claude';
+      if (!providerMap[providerId]) {
+        providerMap[providerId] = { providerId: providerId, sessions: [], directories: [] };
+        dirMaps[providerId] = {};
+        providerGroups.push(providerMap[providerId]);
+      }
+      providerMap[providerId].sessions.push(session);
 
-    container.appendChild(groupEl);
+      var trimmedDir = (session.projectDir || '').trim() || null;
+      var dirKey = providerId + ':' + (trimmedDir || '__unknown__');
+      if (!dirMaps[providerId][dirKey]) {
+        var label = trimmedDir ? (shortProjectPath(trimmedDir) || trimmedDir) : '未知目录';
+        dirMaps[providerId][dirKey] = { key: dirKey, projectDir: trimmedDir, label: label, sessions: [] };
+        providerMap[providerId].directories.push(dirMaps[providerId][dirKey]);
+      }
+      dirMaps[providerId][dirKey].sessions.push(session);
+    }
+    return providerGroups;
+  }
+
+  // === Group expansion persistence (localStorage) ===
+  var GROUP_EXPANSION_KEY = 'sessionGroupExpansion';
+  function readGroupExpansion() {
+    try {
+      var stored = localStorage.getItem(GROUP_EXPANSION_KEY);
+      var parsed = stored ? JSON.parse(stored) : {};
+      return {
+        providers: new Set(Array.isArray(parsed.providers) ? parsed.providers : []),
+        directories: new Set(Array.isArray(parsed.directories) ? parsed.directories : []),
+      };
+    } catch (e) {
+      return { providers: new Set(), directories: new Set() };
+    }
+  }
+  function writeGroupExpansion(providers, directories) {
+    try {
+      localStorage.setItem(GROUP_EXPANSION_KEY, JSON.stringify({
+        providers: Array.from(providers).sort(),
+        directories: Array.from(directories).sort(),
+      }));
+    } catch (e) { /* ignore */ }
+  }
+  var _groupExpansion = readGroupExpansion();
+  function isProviderGroupExpanded(providerId) { return _groupExpansion.providers.has(providerId); }
+  function isDirectoryGroupExpanded(dirKey) { return _groupExpansion.directories.has(dirKey); }
+  function toggleProviderGroup(providerId) {
+    if (_groupExpansion.providers.has(providerId)) _groupExpansion.providers.delete(providerId);
+    else _groupExpansion.providers.add(providerId);
+    writeGroupExpansion(_groupExpansion.providers, _groupExpansion.directories);
+    renderSessionList();
+  }
+  function toggleDirectoryGroup(dirKey) {
+    if (_groupExpansion.directories.has(dirKey)) _groupExpansion.directories.delete(dirKey);
+    else _groupExpansion.directories.add(dirKey);
+    writeGroupExpansion(_groupExpansion.providers, _groupExpansion.directories);
+    renderSessionList();
   }
 
   function createSessionCard(session) {
     var card = document.createElement('div');
     card.className = 'session-card';
-    (function (sid) {
-      card.addEventListener('click', function () { openSession(sid); });
-    })(session.sessionId);
-
-    var title = smartTitle(session);
-
-    // Show subtitle only if firstPrompt differs meaningfully from the title
-    var subtitle = null;
-    if (session.firstPrompt &&
-        session.firstPrompt !== 'No prompt' &&
-        title !== session.firstPrompt &&
-        title !== (session.firstPrompt.length > 80 ? session.firstPrompt.substring(0, 80) + '...' : session.firstPrompt)) {
-      subtitle = session.firstPrompt;
+    if (session.isFavorite) card.classList.add('favorited');
+    if (state.selectedSession && state.selectedSession.sessionId === session.sessionId &&
+        state.selectedSession.projectId === session.projectId &&
+        state.selectedSession.source === session.source) {
+      card.classList.add('active');
     }
 
-    // Build card HTML
-    var html = '<div class="session-card-header">';
+    var sessionKey = getSessionKey(session);
+    var isChecked = state.batchMode && state.selectedSessionKeys.has(sessionKey);
+    if (state.batchMode) card.classList.add('selectable');
+    if (isChecked) card.classList.add('checked');
 
-    // Favorite star (#6) - only show if favorited
-    if (session.isFavorite) {
-      html += '<span class="session-star favorited">&#9733;</span>';
-    }
+    var title = session.title || session.sessionId.slice(0, 8);
+    var src = session.source || 'claude';
+    var sourceLabel = SOURCE_LABELS[src] || src;
+    var projectLabel = session.projectDir ? shortProjectPath(session.projectDir) : session.projectId;
+    var timeLabel = formatRelativeTime(session.lastActiveAt || session.createdAt);
 
-    // Title
-    html += '<span class="session-title">' + escapeHtml(title) + '</span>';
-    html += '</div>';
+    card.innerHTML =
+      (state.batchMode ? '<input type="checkbox" class="session-checkbox"' + (isChecked ? ' checked' : '') + '>' : '') +
+      '<span class="session-star">' + (session.isFavorite ? '&#9733;' : '&#9734;') + '</span>' +
+      '<div class="session-card-body">' +
+        '<div class="session-card-top">' +
+          '<span class="session-name">' + escapeHtml(title) + '</span>' +
+          '<span class="session-source ' + escapeHtml(src) + '">' + escapeHtml(sourceLabel) + '</span>' +
+        '</div>' +
+        '<div class="session-card-bottom">' +
+          '<span class="session-project" title="' + escapeHtml(session.projectDir || session.projectId) + '">' + escapeHtml(projectLabel) + '</span>' +
+          '<span class="session-time">' + escapeHtml(timeLabel) + '</span>' +
+        '</div>' +
+        (session.tags && session.tags.length > 0
+          ? '<div class="session-tags">' + session.tags.map(function (t) { return '<span class="tag">' + escapeHtml(t) + '</span>'; }).join('') + '</div>'
+          : '') +
+      '</div>';
 
-    // Subtitle (first prompt preview, only if different from title)
-    if (subtitle) {
-      var truncatedSubtitle = subtitle.length > 120 ? subtitle.substring(0, 120) + '...' : subtitle;
-      html += '<div class="session-subtitle">' + escapeHtml(truncatedSubtitle) + '</div>';
-    }
-
-    // Meta row: source, date, message count, branch, session ID
-    html += '<div class="session-meta">';
-    var src = state.currentProjectSource || 'claude';
-    html += '<span class="session-source ' + escapeHtml(src) + '">' + escapeHtml(SOURCE_LABELS[src] || src) + '</span>';
-    html += '<span class="session-date">' + escapeHtml(formatTime(session.modified)) + '</span>';
-    html += '<span class="session-msg-count">' + escapeHtml(String(session.messageCount || 0)) + ' messages</span>';
-    if (session.gitBranch) {
-      html += '<span class="session-branch">' + escapeHtml(session.gitBranch) + '</span>';
-    }
-    if (session.sessionId) {
-      var shortId = session.sessionId.length > 8 ? session.sessionId.slice(-8) : session.sessionId;
-      html += '<span class="session-id" title="Click to copy: ' + escapeHtml(session.sessionId) + '" data-sid="' + escapeHtml(session.sessionId) + '">#' + escapeHtml(shortId) + '</span>';
-    }
-    html += '</div>';
-
-    // Tags
-    if (session.tags && session.tags.length > 0) {
-      html += '<div class="session-tags">';
-      for (var i = 0; i < session.tags.length; i++) {
-        html += '<span class="tag">' + escapeHtml(session.tags[i]) + '</span>';
+    if (state.batchMode) {
+      var checkbox = card.querySelector('.session-checkbox');
+      if (checkbox) {
+        (function (s, key, cb) {
+          checkbox.addEventListener('click', function (e) { e.stopPropagation(); });
+          checkbox.addEventListener('change', function () {
+            toggleSessionChecked(s, key);
+          });
+        })(session, sessionKey, checkbox);
       }
-      html += '</div>';
-    }
-
-    card.innerHTML = html;
-
-    // Click to copy session ID
-    var sidEl = card.querySelector('.session-id');
-    if (sidEl) {
-      sidEl.addEventListener('click', function (e) {
-        e.stopPropagation();
-        var fullId = this.getAttribute('data-sid');
-        navigator.clipboard.writeText(fullId).then(function () {
-          showToast('Session ID copied');
-        });
-      });
+      (function (s, key) {
+        card.addEventListener('click', function () { toggleSessionChecked(s, key, !state.selectedSessionKeys.has(key)); });
+      })(session, sessionKey);
+    } else {
+      (function (s) {
+        card.addEventListener('click', function () { openSession(s); });
+      })(session);
     }
 
     return card;
   }
 
-  // =========================================================================
-  // Open a session (chat view) (#7)
-  // =========================================================================
+  function getSessionKey(session) {
+    return (session.source || 'claude') + ':' + session.projectId + ':' + session.sessionId;
+  }
 
-  async function openSession(sessionId) {
-    if (!state.currentProjectId) return;
+  // === Batch mode ===
+  function toggleBatchMode() {
+    state.batchMode = !state.batchMode;
+    if (!state.batchMode) {
+      state.selectedSessionKeys = new Set();
+    }
+    updateBatchUI();
+    renderSessionList();
+  }
 
-    state.currentSessionId = sessionId;
+  function exitBatchMode() {
+    state.batchMode = false;
+    state.selectedSessionKeys = new Set();
+    updateBatchUI();
+    renderSessionList();
+  }
 
-    // Navigate via router (#9)
-    if (!window.App._routerDriven && window.Router && window.Router.navigate) {
-      window.Router.navigate('#/project/' + encodeURIComponent(state.currentProjectId) + '/session/' + encodeURIComponent(sessionId));
+  function toggleSessionChecked(session, key, checked) {
+    if (checked === undefined) checked = !state.selectedSessionKeys.has(key);
+    if (checked) state.selectedSessionKeys.add(key);
+    else state.selectedSessionKeys.delete(key);
+    updateBatchUI();
+    renderSessionList();
+  }
+
+  function toggleSelectAllVisible() {
+    var allSelected = state.filteredSessions.every(function (s) { return state.selectedSessionKeys.has(getSessionKey(s)); });
+    for (var i = 0; i < state.filteredSessions.length; i++) {
+      var key = getSessionKey(state.filteredSessions[i]);
+      if (allSelected) state.selectedSessionKeys.delete(key);
+      else state.selectedSessionKeys.add(key);
+    }
+    updateBatchUI();
+    renderSessionList();
+  }
+
+  function updateBatchUI() {
+    if (dom.batchToolbar) {
+      if (state.batchMode) dom.batchToolbar.classList.remove('hidden');
+      else dom.batchToolbar.classList.add('hidden');
+    }
+    if (dom.batchSelectedCount) {
+      dom.batchSelectedCount.textContent = state.selectedSessionKeys.size + ' selected';
+    }
+    if (dom.batchModeBtn) {
+      dom.batchModeBtn.classList.toggle('active', state.batchMode);
+    }
+  }
+
+  async function batchDelete() {
+    if (state.selectedSessionKeys.size === 0) {
+      showToast('No sessions selected');
+      return;
+    }
+    if (!confirm('Delete ' + state.selectedSessionKeys.size + ' selected session(s)? They will be hidden from all lists.')) {
+      return;
+    }
+
+    var items = [];
+    var keyToSession = {};
+    for (var i = 0; i < state.allSessions.length; i++) {
+      var s = state.allSessions[i];
+      var key = getSessionKey(s);
+      if (state.selectedSessionKeys.has(key)) {
+        items.push({ projectId: s.projectId, sessionId: s.sessionId });
+        keyToSession[key] = s;
+      }
     }
 
     try {
+      var result = await api('/api/sessions/batch-meta', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: items, patch: { isDeleted: true } }),
+      });
+      var successCount = result.successCount || 0;
+      var failCount = result.failCount || 0;
+      showToast('Deleted ' + successCount + ' session(s)' + (failCount ? ' (' + failCount + ' failed)' : ''));
+
+      // Remove successfully deleted from local list
+      var deletedKeys = new Set();
+      if (result.results) {
+        for (var j = 0; j < result.results.length; j++) {
+          if (result.results[j].success) {
+            deletedKeys.add(result.results[j].projectId + ':' + result.results[j].sessionId);
+          }
+        }
+      }
+      state.allSessions = state.allSessions.filter(function (s) {
+        return !deletedKeys.has(s.projectId + ':' + s.sessionId);
+      });
+      state.selectedSessionKeys = new Set();
+      exitBatchMode();
+      applyFilters();
+    } catch (err) {
+      console.error('Batch delete failed:', err);
+      showToast('Batch delete failed: ' + err.message);
+    }
+  }
+
+  // === Grouped view toggle ===
+  function toggleListViewMode() {
+    state.listViewMode = state.listViewMode === 'flat' ? 'grouped' : 'flat';
+    localStorage.setItem('sessionListViewMode', state.listViewMode);
+    if (dom.groupToggleBtn) dom.groupToggleBtn.classList.toggle('active', state.listViewMode === 'grouped');
+    renderSessionList();
+  }
+
+  function shortProjectPath(projectDir) {
+    if (!projectDir) return '';
+    var parts = projectDir.replace(/\\/g, '/').split('/').filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : projectDir;
+  }
+
+  // =========================================================================
+  // Open a session (chat view) in the right panel
+  // =========================================================================
+
+  async function openSession(session) {
+    state.selectedSession = session;
+
+    // Navigate via router
+    if (!window.App._routerDriven && window.Router && window.Router.navigate) {
+      window.Router.navigate(
+        '#/session/' + encodeURIComponent(session.source) +
+        '/' + encodeURIComponent(session.projectId) +
+        '/' + encodeURIComponent(session.sessionId)
+      );
+    }
+
+    // Re-render list to apply active highlight
+    renderSessionList();
+
+    try {
       var data = await api(
-        '/api/projects/' + encodeURIComponent(state.currentProjectId) +
-        '/sessions/' + encodeURIComponent(sessionId)
+        '/api/projects/' + encodeURIComponent(session.projectId) +
+        '/sessions/' + encodeURIComponent(session.sessionId)
       );
 
       state.currentMessages = data.messages || [];
@@ -782,31 +646,16 @@
         totalPages: data.totalPages,
       };
 
-      // Find session info from loaded sessions list
-      var sessionInfo = null;
-      for (var i = 0; i < state.sessions.length; i++) {
-        if (state.sessions[i].sessionId === sessionId) {
-          sessionInfo = state.sessions[i];
-          break;
-        }
-      }
-      if (!sessionInfo) sessionInfo = {};
+      setupChatHeader(session, data);
 
-      // Set up chat header
-      setupChatHeader(sessionInfo, data);
-
-      // Pass file changes to DiffView module
       if (window.DiffView && window.DiffView.setFileChanges) {
         window.DiffView.setFileChanges(data.fileChanges || []);
       }
 
-      // Render messages via ChatView module
       if (window.ChatView) {
         if (data.source === 'codex' && window.ChatView.renderCodex) {
-          // Codex: transparent passthrough, render raw events
           window.ChatView.renderCodex(data);
         } else if (data.source === 'opencode' && window.ChatView.renderOpenCode) {
-          // OpenCode: render from database messages
           window.ChatView.renderOpenCode(data);
         } else if (window.ChatView.render) {
           window.ChatView.render(state.currentMessages, {
@@ -824,7 +673,6 @@
 
       showView('chat');
 
-      // Scroll to bottom of chat
       if (dom.chatMessages) {
         dom.chatMessages.scrollTop = dom.chatMessages.scrollHeight;
       }
@@ -834,9 +682,6 @@
     }
   }
 
-  /**
-   * Fallback message renderer when ChatView module is not loaded.
-   */
   function renderMessagesFallback(messages) {
     if (!dom.messagesContainer) return;
     dom.messagesContainer.innerHTML = '';
@@ -844,14 +689,11 @@
       var msg = messages[i];
       var el = document.createElement('div');
       el.className = 'message ' + (msg.type === 'user' ? 'user-msg' : 'assistant-msg');
-
       var headerHtml = '<div class="message-header">' +
         '<span class="message-role ' + escapeHtml(msg.type) + '">' +
-        (msg.type === 'user' ? 'User' : (msg.model || 'Claude')) +
-        '</span>' +
+        (msg.type === 'user' ? 'User' : (msg.model || 'Claude')) + '</span>' +
         '<span class="message-time">' + (msg.timestamp ? formatTime(msg.timestamp) : '') + '</span>' +
         '</div>';
-
       var bodyHtml = '<div class="message-body">';
       if (msg.type === 'user') {
         bodyHtml += renderMarkdown(msg.text || '');
@@ -866,15 +708,11 @@
         }
       }
       bodyHtml += '</div>';
-
       el.innerHTML = headerHtml + bodyHtml;
       dom.messagesContainer.appendChild(el);
     }
   }
 
-  /**
-   * Minimal markdown renderer (fallback when ChatView is not loaded).
-   */
   function renderMarkdown(text) {
     if (typeof marked !== 'undefined' && marked.parse) {
       return marked.parse(text);
@@ -882,28 +720,25 @@
     return '<p>' + escapeHtml(text) + '</p>';
   }
 
-  function setupChatHeader(sessionInfo, data) {
-    // Title
+  function setupChatHeader(session, data) {
     var title = smartTitle({
-      displayName: sessionInfo.displayName || data.customName || 'Untitled',
+      displayName: session.title || data.customName || 'Untitled',
       customName: data.customName,
-      firstPrompt: sessionInfo.firstPrompt || '',
+      firstPrompt: session.firstPrompt || '',
     });
 
     if (dom.chatTitle) {
       dom.chatTitle.textContent = title;
     }
 
-    // Meta info
     if (dom.chatMeta) {
       var parts = [];
-      if (sessionInfo.modified) parts.push(formatDate(sessionInfo.modified));
+      if (session.lastActiveAt) parts.push(formatDate(session.lastActiveAt));
       if (data.totalMessages) parts.push(data.totalMessages + ' messages');
-      if (sessionInfo.gitBranch) parts.push(sessionInfo.gitBranch);
+      if (session.source) parts.push(SOURCE_LABELS[session.source] || session.source);
       dom.chatMeta.textContent = parts.join(' | ');
     }
 
-    // Tags
     if (dom.chatTags) {
       var tags = data.tags || [];
       if (tags.length > 0) {
@@ -917,29 +752,20 @@
       }
     }
 
-    // Resume 按钮：Claude 和 Codex 都支持恢复会话
     if (dom.resumeBtn) {
       dom.resumeBtn.innerHTML = '&#9654; Resume';
       dom.resumeBtn.title = '在终端中恢复此会话';
     }
 
-    // Favorite button state (#6)
     updateFavoriteButton(data.isFavorite);
   }
 
-  /**
-   * 判断是否为 Codex 项目（projectId 以 "codex:" 开头）。
-   */
-  function isCodexProject(pid) {
-    return pid && pid.startsWith('codex:');
-  }
+  // =========================================================================
+  // Resume / copy command
+  // =========================================================================
 
-  /**
-   * 在系统终端中恢复当前会话（Claude）或打开项目目录（Codex）。
-   * 调用后端 POST /api/open-terminal 接口。
-   */
   async function resumeSession() {
-    if (!state.currentProjectId || !state.currentSessionId) {
+    if (!state.selectedSession) {
       showToast('No active session', 'error');
       return;
     }
@@ -948,8 +774,8 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          projectId: state.currentProjectId,
-          sessionId: state.currentSessionId,
+          projectId: state.selectedSession.projectId,
+          sessionId: state.selectedSession.sessionId,
         }),
       });
       showToast('Terminal opened');
@@ -958,62 +784,19 @@
     }
   }
 
-  /**
-   * 复制恢复会话的命令到剪贴板
-   */
   async function copyResumeCommand() {
-    if (!state.currentProjectId || !state.currentSessionId) {
+    if (!state.selectedSession) {
       showToast('No active session', 'error');
       return;
     }
     try {
-      const data = await api('/api/resume-command?projectId=' + encodeURIComponent(state.currentProjectId) + '&sessionId=' + encodeURIComponent(state.currentSessionId));
+      var data = await api('/api/resume-command?projectId=' + encodeURIComponent(state.selectedSession.projectId) + '&sessionId=' + encodeURIComponent(state.selectedSession.sessionId));
       if (data && data.command) {
         await navigator.clipboard.writeText(data.command);
         showToast('Command copied: ' + data.command);
       }
     } catch (err) {
       showToast('Failed: ' + err.message, 'error');
-    }
-  }
-
-  /**
-   * 导出项目所有会话为 zip 压缩包
-   */
-  async function exportProject(format) {
-    if (!state.currentProjectId) {
-      showToast('No project selected', 'error');
-      return;
-    }
-    try {
-      showToast('Exporting...');
-      const response = await fetch('/api/projects/' + encodeURIComponent(state.currentProjectId) + '/export?format=' + (format || 'json'));
-      if (!response.ok) {
-        const err = await response.json();
-        throw new Error(err.error || 'Export failed');
-      }
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = state.currentProjectId.replace(/[\/\\:]/g, '-').substring(0, 50) + '-sessions.zip';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      showToast('Export complete');
-    } catch (err) {
-      showToast('Export failed: ' + err.message, 'error');
-    }
-  }
-
-  /**
-   * 打开项目导出格式选择弹窗
-   */
-  function openExportProjectModal() {
-    var modal = document.getElementById('exportProjectModal');
-    if (modal) {
-      modal.classList.remove('hidden');
     }
   }
 
@@ -1032,23 +815,23 @@
   // Navigation helpers
   // =========================================================================
 
-  function goBackToSessions() {
-    resetPromptsOnly();
-    state.currentSessionId = null;
+  function goHome() {
+    state.selectedSession = null;
     state.currentMessages = [];
     state.currentSessionMeta = {};
+    resetPromptsOnly();
+    showView('welcome');
+    if (window.Router) window.Router.navigate('#/');
+    document.querySelectorAll('.nav-btn').forEach(function (btn) { btn.classList.remove('active'); });
+  }
 
-    if (state.currentProjectId) {
-      if (window.Router && window.Router.navigate) {
-        window.Router.navigate('#/project/' + encodeURIComponent(state.currentProjectId));
-      }
-      showView('sessions');
-    } else {
-      if (window.Router && window.Router.navigate) {
-        window.Router.navigate('#/');
-      }
-      showView('welcome');
-    }
+  function goBackToSessions() {
+    resetPromptsOnly();
+    state.currentMessages = [];
+    state.currentSessionMeta = {};
+    // Keep selectedSession so user returns to the same chat; just switch view
+    showView('welcome');
+    if (window.Router) window.Router.navigate('#/');
   }
 
   // =========================================================================
@@ -1075,7 +858,6 @@
       if (bar) bar.classList.add('hidden');
     }
 
-    // Re-execute search if search bar is open, so results match current visibility
     var searchBar = document.getElementById('chatSearchBar');
     var searchInput = document.getElementById('chatSearchInput');
     if (searchBar && !searchBar.classList.contains('hidden') && searchInput && searchInput.value.trim()) {
@@ -1132,8 +914,8 @@
   }
 
   async function refreshCurrentSession() {
-    if (state.currentProjectId && state.currentSessionId) {
-      await openSession(state.currentSessionId);
+    if (state.selectedSession) {
+      await openSession(state.selectedSession);
     }
   }
 
@@ -1141,28 +923,14 @@
   // Data refresh (visibility-based + manual)
   // =========================================================================
 
-  /**
-   * Refresh data for the currently active view.
-   */
   async function refreshCurrentView() {
-    if (state.currentSessionId && state.currentProjectId) {
-      // Chat detail view: reload session messages
-      await openSession(state.currentSessionId);
-    } else if (state.currentProjectId) {
-      // Session list view: reload sessions
-      await loadSessions(state.currentProjectId);
+    if (state.selectedSession) {
+      await openSession(state.selectedSession);
     } else {
-      // Welcome view: reload project list
-      await loadProjects();
+      await loadAllSessions();
     }
   }
 
-  /**
-   * Set up visibility-based auto-refresh.
-   * When the page becomes visible again (user switches back to this tab),
-   * automatically refresh the current view's data.
-   * Throttled: at most once per 5 seconds to avoid unnecessary requests.
-   */
   var _lastRefreshTime = 0;
   var REFRESH_THROTTLE_MS = 5000;
 
@@ -1179,29 +947,12 @@
   }
 
   // =========================================================================
-  // Event binding (#8)
+  // Event binding
   // =========================================================================
 
   function bindEvents() {
-    // Home link (Claude Code title)
-    var homeBtn = document.getElementById('homeBtn');
-    var homeBtnSub = document.getElementById('homeBtnSub');
-    function goHome() {
-      state.currentProjectId = null;
-      state.currentSessionId = null;
-      resetPromptsOnly();
-      renderProjectList();
-      showView('welcome');
-      if (window.Router) window.Router.navigate('#/');
-      document.querySelectorAll('.sidebar-btn').forEach(function (btn) { btn.classList.remove('active'); });
-    }
-    if (homeBtn) homeBtn.addEventListener('click', goHome);
-    if (homeBtnSub) homeBtnSub.addEventListener('click', goHome);
-
-    // Back button
-    if (dom.backBtn) {
-      dom.backBtn.addEventListener('click', goBackToSessions);
-    }
+    // Home link
+    if (dom.homeBtn) dom.homeBtn.addEventListener('click', goHome);
 
     // Rename button
     if (dom.renameBtn) {
@@ -1239,48 +990,14 @@
       });
     }
 
-    // Resume 按钮：在终端中恢复会话
+    // Resume button
     if (dom.resumeBtn) {
       dom.resumeBtn.addEventListener('click', resumeSession);
     }
 
-    // 复制命令按钮
+    // Copy command button
     if (dom.copyCommandBtn) {
       dom.copyCommandBtn.addEventListener('click', copyResumeCommand);
-    }
-
-    // 项目导出按钮 - 打开格式选择弹窗
-    if (dom.exportProjectBtn) {
-      dom.exportProjectBtn.addEventListener('click', openExportProjectModal);
-    }
-
-    // 项目导出弹窗按钮
-    var exportProjectMdBtn = document.getElementById('exportProjectMdBtn');
-    var exportProjectJsonBtn = document.getElementById('exportProjectJsonBtn');
-    var exportProjectCancelBtn = document.getElementById('exportProjectCancelBtn');
-    var exportProjectModal = document.getElementById('exportProjectModal');
-
-    if (exportProjectMdBtn) {
-      exportProjectMdBtn.addEventListener('click', function () {
-        exportProjectModal.classList.add('hidden');
-        exportProject('markdown');
-      });
-    }
-    if (exportProjectJsonBtn) {
-      exportProjectJsonBtn.addEventListener('click', function () {
-        exportProjectModal.classList.add('hidden');
-        exportProject('json');
-      });
-    }
-    if (exportProjectCancelBtn) {
-      exportProjectCancelBtn.addEventListener('click', function () {
-        exportProjectModal.classList.add('hidden');
-      });
-    }
-    if (exportProjectModal) {
-      exportProjectModal.querySelector('.modal-overlay').addEventListener('click', function () {
-        exportProjectModal.classList.add('hidden');
-      });
     }
 
     // Global search button
@@ -1292,40 +1009,13 @@
       });
     }
 
-    // Prompts back button
-    var promptsBackBtn = document.getElementById('promptsBackBtn');
-    if (promptsBackBtn) {
-      promptsBackBtn.addEventListener('click', function () {
-        if (state.currentSessionId && state.currentProjectId) {
-          showView('chat');
-          if (window.Router) window.Router.navigate('#/project/' + encodeURIComponent(state.currentProjectId) + '/session/' + encodeURIComponent(state.currentSessionId));
-        } else if (state.currentProjectId) {
-          showView('sessions');
-          if (window.Router) window.Router.navigate('#/project/' + encodeURIComponent(state.currentProjectId));
-        } else {
-          showView('welcome');
-          if (window.Router) window.Router.navigate('#/');
-        }
-        if (dom.promptsBtn) dom.promptsBtn.classList.remove('active');
-      });
-    }
-
-    // Prompts library buttons (sidebar = toggle)
+    // Prompts library button
     if (dom.promptsBtn) {
       dom.promptsBtn.addEventListener('click', function () {
         var promptsView = document.getElementById('promptsView');
         if (promptsView && promptsView.classList.contains('active')) {
-          // Already on prompts → go back
-          if (state.currentSessionId && state.currentProjectId) {
-            showView('chat');
-            if (window.Router) window.Router.navigate('#/project/' + encodeURIComponent(state.currentProjectId) + '/session/' + encodeURIComponent(state.currentSessionId));
-          } else if (state.currentProjectId) {
-            showView('sessions');
-            if (window.Router) window.Router.navigate('#/project/' + encodeURIComponent(state.currentProjectId));
-          } else {
-            showView('welcome');
-            if (window.Router) window.Router.navigate('#/');
-          }
+          showView('welcome');
+          if (window.Router) window.Router.navigate('#/');
           dom.promptsBtn.classList.remove('active');
         } else if (window.Prompts && window.Prompts.activate) {
           window.Prompts.activate();
@@ -1333,14 +1023,7 @@
         }
       });
     }
-    if (dom.projectPromptsBtn) {
-      dom.projectPromptsBtn.addEventListener('click', function () {
-        if (window.Prompts && window.Prompts.activate && state.currentProjectId) {
-          window.Prompts.activate(state.currentProjectId);
-          if (window.Router) window.Router.navigate('#/prompts/project/' + encodeURIComponent(state.currentProjectId));
-        }
-      });
-    }
+
     if (dom.sessionPromptsBtn) {
       dom.sessionPromptsBtn.addEventListener('click', togglePromptsOnly);
     }
@@ -1374,52 +1057,18 @@
       });
     }
 
-    // Timeline back button
-    if (dom.timelineBackBtn) {
-      dom.timelineBackBtn.addEventListener('click', function () {
-        if (state.currentSessionId) {
-          showView('chat');
-        } else if (state.currentProjectId) {
-          if (window.Router && window.Router.navigate) {
-            window.Router.navigate('#/project/' + encodeURIComponent(state.currentProjectId));
-          }
-          showView('sessions');
-        } else {
-          if (window.Router && window.Router.navigate) {
-            window.Router.navigate('#/');
-          }
-          showView('welcome');
-        }
-      });
-    }
-
-    // Stats back button (handled by Stats.init() if module loaded)
-    if (dom.statsBackBtn && !(window.Stats && window.Stats.init)) {
-      dom.statsBackBtn.addEventListener('click', function () {
-        if (state.currentSessionId) {
-          showView('chat');
-        } else if (state.currentProjectId) {
-          showView('sessions');
-        } else {
-          showView('welcome');
-        }
-      });
-    }
-
     // Refresh buttons
     if (dom.refreshSessionsBtn) {
       dom.refreshSessionsBtn.addEventListener('click', function () {
-        if (state.currentProjectId) {
-          showToast('Refreshing...');
-          loadSessions(state.currentProjectId);
-        }
+        showToast('Refreshing...');
+        loadAllSessions();
       });
     }
     if (dom.refreshChatBtn) {
       dom.refreshChatBtn.addEventListener('click', function () {
-        if (state.currentSessionId) {
+        if (state.selectedSession) {
           showToast('Refreshing...');
-          openSession(state.currentSessionId);
+          openSession(state.selectedSession);
         }
       });
     }
@@ -1429,12 +1078,31 @@
       dom.themeToggleBtn.addEventListener('click', toggleTheme);
     }
 
-    // Branch filter change (#3)
-    if (dom.branchFilter) {
-      dom.branchFilter.addEventListener('change', applyFilters);
+    // Batch mode toggle
+    if (dom.batchModeBtn) {
+      dom.batchModeBtn.addEventListener('click', toggleBatchMode);
+    }
+    if (dom.batchExitBtn) {
+      dom.batchExitBtn.addEventListener('click', exitBatchMode);
+    }
+    if (dom.batchSelectAllBtn) {
+      dom.batchSelectAllBtn.addEventListener('click', toggleSelectAllVisible);
+    }
+    if (dom.batchDeleteBtn) {
+      dom.batchDeleteBtn.addEventListener('click', batchDelete);
     }
 
-    // Session search input (#4)
+    // Grouped view toggle
+    if (dom.groupToggleBtn) {
+      dom.groupToggleBtn.addEventListener('click', toggleListViewMode);
+    }
+
+    // Source filter change
+    if (dom.sourceFilter) {
+      dom.sourceFilter.addEventListener('change', applyFilters);
+    }
+
+    // Session search input
     if (dom.sessionSearchInput) {
       dom.sessionSearchInput.addEventListener('input', applyFilters);
     }
@@ -1444,28 +1112,18 @@
   // Theme toggle (dark/light)
   // =========================================================================
 
-  /**
-   * Initialize theme from localStorage. Defaults to 'dark' if no preference.
-   */
   function initTheme() {
     var saved = localStorage.getItem('theme') || 'dark';
     applyTheme(saved);
   }
 
-  /**
-   * Apply a theme by setting data-theme on <html> and updating the toggle icon.
-   */
   function applyTheme(theme) {
     document.documentElement.dataset.theme = theme;
     if (dom.themeToggleBtn) {
-      // Sun icon in dark mode (click to switch to light), moon icon in light mode
       dom.themeToggleBtn.innerHTML = theme === 'dark' ? '&#9788;' : '&#9790;';
     }
   }
 
-  /**
-   * Toggle between dark and light themes, persisting the choice.
-   */
   function toggleTheme() {
     var current = document.documentElement.dataset.theme || 'dark';
     var next = current === 'dark' ? 'light' : 'dark';
@@ -1477,29 +1135,29 @@
   }
 
   // =========================================================================
-  // Sidebar splitter (drag to resize)
+  // Sidebar splitter (drag to resize session panel)
   // =========================================================================
 
   function initSplitter() {
     var splitter = document.getElementById('splitter');
-    var sidebar = document.getElementById('sidebar');
-    if (!splitter || !sidebar) return;
+    var panel = document.getElementById('sessionPanel');
+    if (!splitter || !panel) return;
 
     var startX, startWidth;
 
     splitter.addEventListener('mousedown', function (e) {
       e.preventDefault();
       startX = e.clientX;
-      startWidth = sidebar.offsetWidth;
+      startWidth = panel.offsetWidth;
       splitter.classList.add('dragging');
       document.body.style.cursor = 'col-resize';
       document.body.style.userSelect = 'none';
 
       function onMouseMove(e) {
         var newWidth = startWidth + (e.clientX - startX);
-        if (newWidth < 180) newWidth = 180;
+        if (newWidth < 240) newWidth = 240;
         if (newWidth > 500) newWidth = 500;
-        sidebar.style.width = newWidth + 'px';
+        panel.style.width = newWidth + 'px';
       }
 
       function onMouseUp() {
@@ -1508,8 +1166,7 @@
         document.body.style.userSelect = '';
         document.removeEventListener('mousemove', onMouseMove);
         document.removeEventListener('mouseup', onMouseUp);
-        // Save preference
-        localStorage.setItem('sidebarWidth', sidebar.offsetWidth);
+        localStorage.setItem('sessionPanelWidth', panel.offsetWidth);
       }
 
       document.addEventListener('mousemove', onMouseMove);
@@ -1517,11 +1174,11 @@
     });
 
     // Restore saved width
-    var saved = localStorage.getItem('sidebarWidth');
+    var saved = localStorage.getItem('sessionPanelWidth');
     if (saved) {
       var w = parseInt(saved, 10);
-      if (w >= 180 && w <= 500) {
-        sidebar.style.width = w + 'px';
+      if (w >= 240 && w <= 500) {
+        panel.style.width = w + 'px';
       }
     }
   }
@@ -1544,23 +1201,21 @@
     if (window.Timeline && window.Timeline.init) window.Timeline.init();
     if (window.Prompts && window.Prompts.init) window.Prompts.init();
 
-    // Auto-refresh when tab becomes visible
     setupVisibilityRefresh();
-
-    // Initialize sidebar splitter
     initSplitter();
-
-    // Initialize hide tool-only toggle
     initHideToolOnly();
 
-    // Load project list
-    await loadProjects();
+    // Initialize button active states
+    if (dom.groupToggleBtn) dom.groupToggleBtn.classList.toggle('active', state.listViewMode === 'grouped');
+    updateBatchUI();
 
-    // Initialize router (#9)
+    // Load unified session list
+    await loadAllSessions();
+
+    // Initialize router
     if (window.Router && window.Router.init) {
       window.Router.init();
     } else {
-      // No router module -- show welcome
       showView('welcome');
     }
   }
@@ -1575,9 +1230,7 @@
     api: api,
     showView: showView,
     showToast: showToast,
-    loadProjects: loadProjects,
-    selectProject: selectProject,
-    loadSessions: loadSessions,
+    loadAllSessions: loadAllSessions,
     openSession: openSession,
     goBackToSessions: goBackToSessions,
     refreshCurrentSession: refreshCurrentSession,

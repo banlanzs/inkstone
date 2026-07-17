@@ -10,189 +10,205 @@
 </head>
 <body>
   <div id="app">
-    <!-- Sidebar -->
-    <aside id="sidebar">
-      <div class="sidebar-header">
-        <h1 id="homeBtn" class="home-link">CLI History</h1>
-        <p id="homeBtnSub" class="subtitle home-link">Hub</p>
-        <button id="themeToggleBtn" class="btn-theme-toggle" title="Toggle Theme">&#9788;</button>
+    <!-- Top navigation bar -->
+    <nav id="topNav">
+      <span id="homeBtn" class="brand">CLI History Hub</span>
+      <div class="nav-actions">
+        <button id="globalSearchBtn" class="nav-btn" title="Global Search (Ctrl+K)">&#128269; Search</button>
+        <button id="promptsBtn" class="nav-btn" title="Prompt Library">&#128221; Prompts</button>
+        <button id="statsBtn" class="nav-btn" title="Statistics">&#128202; Stats</button>
+        <button id="timelineBtn" class="nav-btn" title="Timeline">&#128197; Timeline</button>
+        <button id="themeToggleBtn" class="nav-btn btn-theme-toggle" title="Toggle Theme">&#9788;</button>
       </div>
-      <div class="sidebar-actions">
-        <button id="globalSearchBtn" class="sidebar-btn" title="Global Search">&#128269; Search</button>
-        <button id="promptsBtn" class="sidebar-btn" title="Prompt Library">&#128221; Prompts</button>
-        <button id="statsBtn" class="sidebar-btn" title="Statistics">&#128202; Stats</button>
-        <button id="timelineBtn" class="sidebar-btn" title="Timeline">&#128197; Timeline</button>
-      </div>
-      <nav id="projectList"></nav>
-    </aside>
+    </nav>
 
-    <!-- Resizable splitter -->
-    <div id="splitter" class="splitter"></div>
-
-    <!-- Main content -->
-    <main id="content">
-      <!-- Welcome view -->
-      <div id="welcomeView" class="view active">
-        <div class="welcome">
-          <h2>CLI History Hub</h2>
-          <p>Browse and manage your AI coding assistant conversation history.</p>
-        </div>
-      </div>
-
-      <!-- Session list view -->
-      <div id="sessionListView" class="view">
-        <div class="view-header session-list-header">
-          <h2 id="sessionListTitle"></h2>
-          <span id="sessionCount" class="badge"></span>
-          <div class="header-actions">
-            <button id="projectPromptsBtn" class="btn-sm" title="View all prompts in this project">&#128221; Prompts</button>
-            <button id="exportProjectBtn" class="btn-sm" title="Export all sessions">&#128229; Export</button>
-            <button id="refreshSessionsBtn" class="btn-refresh" title="Refresh">&#8635; Refresh</button>
-            <select id="branchFilter" class="filter-select">
-              <option value="">All Branches</option>
-            </select>
-            <input type="text" id="sessionSearchInput" placeholder="Filter sessions...">
+    <!-- Main content: dual-panel layout -->
+    <div id="mainContainer">
+      <!-- Left: Session list panel -->
+      <aside id="sessionPanel">
+        <div class="session-panel-header">
+          <div class="session-search-row">
+            <input type="text" id="sessionSearchInput" placeholder="Search sessions..." autocomplete="off">
+            <button id="refreshSessionsBtn" class="btn-icon-sm" title="Refresh">&#8635;</button>
+            <button id="batchModeBtn" class="btn-icon-sm" title="Batch select">&#9744;</button>
+            <button id="groupToggleBtn" class="btn-icon-sm" title="Toggle grouped view">&#9776;</button>
           </div>
+          <select id="sourceFilter" class="filter-select">
+            <option value="all">All Sources</option>
+            <option value="claude">Claude</option>
+            <option value="codex">Codex</option>
+            <option value="opencode">OpenCode</option>
+          </select>
+          <div id="batchToolbar" class="batch-toolbar hidden">
+            <button id="batchSelectAllBtn" class="btn-sm" title="Select all visible">Select All</button>
+            <button id="batchDeleteBtn" class="btn-sm btn-danger-subtle" title="Delete selected">&#128465; Delete Selected</button>
+            <span id="batchSelectedCount" class="batch-count"></span>
+            <button id="batchExitBtn" class="btn-sm" title="Exit batch mode">&#10005; Cancel</button>
+          </div>
+        </div>
+        <div class="session-panel-count">
+          <span id="sessionCount" class="badge">0 sessions</span>
         </div>
         <div id="sessionList" class="session-list"></div>
-      </div>
+      </aside>
 
-      <!-- Chat detail view -->
-      <div id="chatView" class="view">
-        <!-- Scroll FABs -->
-        <div class="scroll-fab-container">
-          <button id="scrollTopBtn" class="scroll-fab hidden" title="Scroll to Top">&#8679;</button>
-          <button id="scrollBottomBtn" class="scroll-fab hidden" title="Scroll to Bottom">&#8681;</button>
-        </div>
-        <div class="view-header chat-header">
-          <button id="backBtn" class="btn-icon" title="Back">&larr;</button>
-          <div class="chat-title-wrap">
-            <button id="favoriteBtn" class="btn-fav" title="Toggle Favorite">&#9734;</button>
-            <h2 id="chatTitle" class="editable-title"></h2>
-            <button id="renameBtn" class="btn-icon-sm" title="Rename">&#9998;</button>
-          </div>
-          <div class="chat-header-right">
-            <div class="resume-group">
-              <button id="resumeBtn" class="btn-sm" title="在终端中恢复此会话">&#9654; Resume</button>
-              <button id="copyCommandBtn" class="btn-sm btn-icon-only" title="复制恢复命令">&#128203;</button>
-            </div>
-            <button id="sessionPromptsBtn" class="btn-sm" title="View prompts only">&#128221; Prompts</button>
-            <button id="filesBtn" class="btn-sm hidden" title="File Changes">&#128196; Files <span id="fileCountBadge" class="file-count-badge hidden"></span></button>
-            <button id="hideToolOnlyBtn" class="btn-sm active" title="Hide tool-only messages">&#9881; Hide Tools</button>
-            <button id="refreshChatBtn" class="btn-refresh" title="Refresh">&#8635; Refresh</button>
-            <button id="tagBtn" class="btn-sm" title="Manage Tags">&#127991; Tags</button>
-            <button id="exportBtn" class="btn-sm" title="Export">&#128228; Export</button>
-            <button id="deleteBtn" class="btn-sm btn-danger-subtle" title="Delete Session">&#128465; Delete</button>
-          </div>
-          <div class="chat-meta-bar">
-            <span id="chatMeta"></span>
-            <span id="chatTags" class="tags-display"></span>
-          </div>
-        </div>
-        <div id="chatSearchBar" class="chat-search-bar hidden">
-          <div class="chat-search-inner">
-            <input type="text" id="chatSearchInput" placeholder="Search in conversation...">
-            <div class="chat-search-opts">
-              <button id="chatSearchMatchCase" class="btn-icon-sm search-opt-btn" title="Match Case">Aa</button>
-              <button id="chatSearchWholeWord" class="btn-icon-sm search-opt-btn" title="Match Whole Word">\b</button>
-              <button id="chatSearchRegex" class="btn-icon-sm search-opt-btn" title="Use Regular Expression">.*</button>
-            </div>
-            <span id="chatSearchCount" class="chat-search-count"></span>
-            <button id="chatSearchPrev" class="btn-icon-sm" title="Previous match">&#9650;</button>
-            <button id="chatSearchNext" class="btn-icon-sm" title="Next match">&#9660;</button>
-            <button id="chatSearchClose" class="btn-icon-sm" title="Close search">&#10005;</button>
-          </div>
-        </div>
-        <div id="promptsOnlyBar" class="prompts-only-bar hidden">
-          <span>Showing prompts only</span>
-          <button id="promptsOnlyDismiss" class="prompts-only-dismiss">Show all messages</button>
-        </div>
-        <div id="chatMessages" class="chat-messages">
-          <div id="loadMoreTop" class="load-more hidden">
-            <button id="loadMoreBtn" class="btn-sm">Load earlier messages</button>
-          </div>
-          <div id="messagesContainer"></div>
-        </div>
-      </div>
+      <!-- Resizable splitter -->
+      <div id="splitter" class="splitter"></div>
 
-      <!-- Diff modal (full-screen) -->
-      <div id="diffModal" class="diff-modal hidden">
-        <div class="diff-modal-overlay"></div>
-        <div class="diff-modal-container">
-          <div class="diff-modal-topbar">
-            <div class="diff-topbar-left">
-              <span class="diff-topbar-title">File Changes</span>
-              <span id="diffFileCounter" class="diff-topbar-counter"></span>
-            </div>
-            <div class="diff-topbar-nav">
-              <button id="diffPrevBtn" class="diff-nav-btn" title="Previous file (&#8592;)">&larr; Prev</button>
-              <button id="diffNextBtn" class="diff-nav-btn" title="Next file (&#8594;)">Next &rarr;</button>
-            </div>
-            <button id="diffCloseBtn" class="diff-close-btn" title="Close (Esc)">&times;</button>
+      <!-- Right: Detail panel -->
+      <section id="detailPanel">
+        <!-- Welcome view -->
+        <div id="welcomeView" class="detail-view active">
+          <div class="welcome">
+            <h2>CLI History Hub</h2>
+            <p>Browse and manage your AI coding assistant conversation history.</p>
+            <p class="welcome-hint">Select a session from the left panel to view its conversation.</p>
           </div>
-          <div class="diff-modal-body">
-            <div id="diffFileSidebar" class="diff-sidebar"></div>
-            <div class="diff-main">
-              <div id="diffHeader" class="diff-content-header"></div>
-              <div id="diffViewport" class="diff-viewport"></div>
+        </div>
+
+        <!-- Chat detail view -->
+        <div id="chatView" class="detail-view">
+          <!-- Scroll FABs -->
+          <div class="scroll-fab-container">
+            <button id="scrollTopBtn" class="scroll-fab hidden" title="Scroll to Top">&#8679;</button>
+            <button id="scrollBottomBtn" class="scroll-fab hidden" title="Scroll to Bottom">&#8681;</button>
+          </div>
+          <div class="view-header chat-header">
+            <div class="chat-title-wrap">
+              <button id="favoriteBtn" class="btn-fav" title="Toggle Favorite">&#9734;</button>
+              <h2 id="chatTitle" class="editable-title"></h2>
+              <button id="renameBtn" class="btn-icon-sm" title="Rename">&#9998;</button>
+            </div>
+            <div class="chat-header-right">
+              <div class="resume-group">
+                <button id="resumeBtn" class="btn-sm" title="在终端中恢复此会话">&#9654; Resume</button>
+                <button id="copyCommandBtn" class="btn-sm btn-icon-only" title="复制恢复命令">&#128203;</button>
+              </div>
+              <button id="sessionPromptsBtn" class="btn-sm" title="View prompts only">&#128221; Prompts</button>
+              <button id="filesBtn" class="btn-sm hidden" title="File Changes">&#128196; Files <span id="fileCountBadge" class="file-count-badge hidden"></span></button>
+              <button id="hideToolOnlyBtn" class="btn-sm active" title="Hide tool-only messages">&#9881; Hide Tools</button>
+              <button id="refreshChatBtn" class="btn-refresh" title="Refresh">&#8635; Refresh</button>
+              <button id="tagBtn" class="btn-sm" title="Manage Tags">&#127991; Tags</button>
+              <button id="exportBtn" class="btn-sm" title="Export">&#128228; Export</button>
+              <button id="deleteBtn" class="btn-sm btn-danger-subtle" title="Delete Session">&#128465; Delete</button>
+            </div>
+            <div class="chat-meta-bar">
+              <span id="chatMeta"></span>
+              <span id="chatTags" class="tags-display"></span>
             </div>
           </div>
-        </div>
-      </div>
-
-      <!-- Timeline view -->
-      <div id="timelineView" class="view">
-        <div class="view-header">
-          <button id="timelineBackBtn" class="btn-icon" title="Back">&larr;</button>
-          <h2>Activity Timeline</h2>
-        </div>
-        <div class="timeline-content">
-          <div id="timelineHeatmap" class="timeline-heatmap"></div>
-        </div>
-      </div>
-
-      <!-- Stats view -->
-      <div id="statsView" class="view">
-        <div class="view-header">
-          <button id="statsBackBtn" class="btn-icon" title="Back">&larr;</button>
-          <h2>Token Usage Statistics</h2>
-          <select id="statsProjectFilter" class="filter-select">
-            <option value="">All Projects</option>
-          </select>
-        </div>
-        <div id="statsContent" class="stats-content">
-          <div class="stats-cards" id="statsCards"></div>
-          <div class="stats-chart-section">
-            <h3>Daily Token Usage</h3>
-            <canvas id="tokenChart" width="800" height="300"></canvas>
+          <div id="chatSearchBar" class="chat-search-bar hidden">
+            <div class="chat-search-inner">
+              <input type="text" id="chatSearchInput" placeholder="Search in conversation...">
+              <div class="chat-search-opts">
+                <button id="chatSearchMatchCase" class="btn-icon-sm search-opt-btn" title="Match Case">Aa</button>
+                <button id="chatSearchWholeWord" class="btn-icon-sm search-opt-btn" title="Match Whole Word">\b</button>
+                <button id="chatSearchRegex" class="btn-icon-sm search-opt-btn" title="Use Regular Expression">.*</button>
+              </div>
+              <span id="chatSearchCount" class="chat-search-count"></span>
+              <button id="chatSearchPrev" class="btn-icon-sm" title="Previous match">&#9650;</button>
+              <button id="chatSearchNext" class="btn-icon-sm" title="Next match">&#9660;</button>
+              <button id="chatSearchClose" class="btn-icon-sm" title="Close search">&#10005;</button>
+            </div>
           </div>
-          <div class="stats-breakdown" id="statsBreakdown"></div>
+          <div id="promptsOnlyBar" class="prompts-only-bar hidden">
+            <span>Showing prompts only</span>
+            <button id="promptsOnlyDismiss" class="prompts-only-dismiss">Show all messages</button>
+          </div>
+          <div id="chatBody" class="chat-body">
+            <div id="chatMessages" class="chat-messages">
+              <div id="loadMoreTop" class="load-more hidden">
+                <button id="loadMoreBtn" class="btn-sm">Load earlier messages</button>
+              </div>
+              <div id="messagesContainer"></div>
+            </div>
+            <div id="tocSidebar" class="toc-sidebar hidden">
+              <div class="toc-header">
+                <span>&#9776;</span>
+                <span>Table of Contents</span>
+              </div>
+              <div id="tocList" class="toc-list"></div>
+            </div>
+          </div>
+          <button id="tocFab" class="toc-fab hidden" title="Table of Contents">&#9776;</button>
         </div>
-      </div>
 
-      <!-- Prompts Library view -->
-      <div id="promptsView" class="view">
-        <div class="view-header prompts-header">
-          <button id="promptsBackBtn" class="btn-icon" title="Back">&larr;</button>
-          <h2>Prompt Library</h2>
-          <div class="header-actions">
-            <select id="promptsProjectFilter" class="filter-select">
+        <!-- Diff modal (full-screen) -->
+        <div id="diffModal" class="diff-modal hidden">
+          <div class="diff-modal-overlay"></div>
+          <div class="diff-modal-container">
+            <div class="diff-modal-topbar">
+              <div class="diff-topbar-left">
+                <span class="diff-topbar-title">File Changes</span>
+                <span id="diffFileCounter" class="diff-topbar-counter"></span>
+              </div>
+              <div class="diff-topbar-nav">
+                <button id="diffPrevBtn" class="diff-nav-btn" title="Previous file (&#8592)">&larr; Prev</button>
+                <button id="diffNextBtn" class="diff-nav-btn" title="Next file (&#8594)">Next &rarr;</button>
+              </div>
+              <button id="diffCloseBtn" class="diff-close-btn" title="Close (Esc)">&times;</button>
+            </div>
+            <div class="diff-modal-body">
+              <div id="diffFileSidebar" class="diff-sidebar"></div>
+              <div class="diff-main">
+                <div id="diffHeader" class="diff-content-header"></div>
+                <div id="diffViewport" class="diff-viewport"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Timeline view -->
+        <div id="timelineView" class="detail-view">
+          <div class="view-header">
+            <h2>Activity Timeline</h2>
+          </div>
+          <div class="timeline-content">
+            <div id="timelineHeatmap" class="timeline-heatmap"></div>
+          </div>
+        </div>
+
+        <!-- Stats view -->
+        <div id="statsView" class="detail-view">
+          <div class="view-header">
+            <h2>Token Usage Statistics</h2>
+            <select id="statsProjectFilter" class="filter-select">
               <option value="">All Projects</option>
             </select>
-            <select id="promptsSessionFilter" class="filter-select">
-              <option value="">All Sessions</option>
-            </select>
-            <button id="refreshPromptsBtn" class="btn-refresh" title="Refresh">&#8635; Refresh</button>
+          </div>
+          <div id="statsContent" class="stats-content">
+            <div class="stats-cards" id="statsCards"></div>
+            <div class="stats-chart-section">
+              <h3>Daily Token Usage</h3>
+              <canvas id="tokenChart" width="800" height="300"></canvas>
+            </div>
+            <div class="stats-breakdown" id="statsBreakdown"></div>
           </div>
         </div>
-        <div id="promptsContent" class="prompts-content">
-          <div id="promptsGrid" class="prompts-grid"></div>
-          <div id="promptsLoadMore" class="load-more hidden">
-            <button id="promptsLoadMoreBtn" class="btn-sm">Load more prompts...</button>
+
+        <!-- Prompts Library view -->
+        <div id="promptsView" class="detail-view">
+          <div class="view-header prompts-header">
+            <h2>Prompt Library</h2>
+            <div class="header-actions">
+              <select id="promptsProjectFilter" class="filter-select">
+                <option value="">All Projects</option>
+              </select>
+              <select id="promptsSessionFilter" class="filter-select">
+                <option value="">All Sessions</option>
+              </select>
+              <button id="refreshPromptsBtn" class="btn-refresh" title="Refresh">&#8635; Refresh</button>
+            </div>
+          </div>
+          <div id="promptsContent" class="prompts-content">
+            <div id="promptsGrid" class="prompts-grid"></div>
+            <div id="promptsLoadMore" class="load-more hidden">
+              <button id="promptsLoadMoreBtn" class="btn-sm">Load more prompts...</button>
+            </div>
           </div>
         </div>
-      </div>
-    </main>
+      </section>
+    </div>
   </div>
 
   <!-- Modals -->
@@ -246,26 +262,6 @@
       </div>
       <div class="modal-actions">
         <button id="exportCancelBtn" class="btn btn-cancel">Close</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="exportProjectModal" class="modal hidden">
-    <div class="modal-overlay"></div>
-    <div class="modal-content">
-      <h3>Export All Sessions</h3>
-      <div class="export-options">
-        <button id="exportProjectMdBtn" class="export-option">
-          <span class="export-icon">&#128196;</span>
-          <span>Markdown (.zip)</span>
-        </button>
-        <button id="exportProjectJsonBtn" class="export-option">
-          <span class="export-icon">&#128190;</span>
-          <span>JSON (.zip)</span>
-        </button>
-      </div>
-      <div class="modal-actions">
-        <button id="exportProjectCancelBtn" class="btn btn-cancel">Close</button>
       </div>
     </div>
   </div>

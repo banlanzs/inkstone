@@ -185,13 +185,15 @@ window.Search = (function () {
       // Click -> close modal and navigate to the session
       var pId = result.projectId;
       var sId = result.sessionId;
+      // Infer source from projectId prefix
+      var source = pId && pId.startsWith('codex:') ? 'codex' : pId && pId.startsWith('opencode:') ? 'opencode' : 'claude';
       item.addEventListener('click', function () {
         close();
         if (window.App && window.App.state) {
           window.App.state.activeSearchKeyword = query;
         }
-        // Set hash directly (don't use Router.navigate which suppresses hashchange)
-        window.location.hash = '#/project/' + encodeURIComponent(pId) + '/session/' + encodeURIComponent(sId);
+        // Set hash to new session route format
+        window.location.hash = '#/session/' + encodeURIComponent(source) + '/' + encodeURIComponent(pId) + '/' + encodeURIComponent(sId);
       });
 
       resultsContainer.appendChild(item);
