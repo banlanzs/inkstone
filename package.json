@@ -46,7 +46,7 @@
   },
   "homepage": "https://github.com/nameIsNoPublic/cli-history-hub",
   "dependencies": {
-    "adm-zip": "^0.5.17",
+    "adm-zip": "^0.6.0",
     "archiver": "^8.0.0",
     "better-sqlite3": "^12.10.0",
     "express": "^4.21.0"
