@@ -1523,64 +1523,90 @@ app.get('/api/projects', (req, res) => {
   }
 });
 
-// ---------------------------------------------------------------------------
-// 1b. GET /api/sessions — Unified session listing across all data sources
-// ---------------------------------------------------------------------------
-app.get('/api/sessions', (req, res) => {
-  try {
-    const sourceFilter = req.query.source; // optional: 'claude' | 'codex' | 'opencode'
-    const allSessions = [];
+function sortUnifiedSessions(allSessions) {
+  allSessions.sort((a, b) => {
+    if (a.isFavorite !== b.isFavorite) return a.isFavorite ? -1 : 1;
+    const aTs = a.lastActiveAt || a.createdAt || '';
+    const bTs = b.lastActiveAt || b.createdAt || '';
+    return bTs.localeCompare(aTs);
+  });
+  return allSessions;
+}
 
-    // --- Claude sessions ---
-    if (!sourceFilter || sourceFilter === 'claude') {
-      const projectDirs = listProjectDirs();
-      for (const { dirName, dirPath } of projectDirs) {
-        for (const meta of scanProjectSessions(dirPath)) {
-          allSessions.push({
-            sessionId: meta.sessionId,
-            title: meta.displayName,
-            projectId: dirName,
-            projectDir: meta.projectPath || null,
-            source: 'claude',
-            createdAt: meta.created,
-            lastActiveAt: meta.modified,
-            messageCount: meta.messageCount,
-            tags: meta.tags,
-            isFavorite: meta.isFavorite,
-            resumeCommand: `claude --resume ${meta.sessionId}`,
-            sourcePath: path.join(dirPath, meta.sessionId + '.jsonl'),
-          });
-        }
-      }
-      // WSL Claude sessions
-      const wslDirs = listWslProjectDirs();
-      for (const { dirName, dirPath } of wslDirs) {
-        for (const meta of scanProjectSessions(dirPath)) {
-          const distro = getWslDistroFromDir(dirPath);
-          allSessions.push({
-            sessionId: meta.sessionId,
-            title: meta.displayName,
-            projectId: dirName,
-            projectDir: meta.projectPath || null,
-            source: 'claude',
-            createdAt: meta.created,
-            lastActiveAt: meta.modified,
-            messageCount: meta.messageCount,
-            tags: meta.tags,
-            isFavorite: meta.isFavorite,
-            resumeCommand: `claude --resume ${meta.sessionId}`,
-            sourcePath: path.join(dirPath, meta.sessionId + '.jsonl'),
-            wslDistro: distro || undefined,
-          });
-        }
+function claudeMetaToListItem(meta, dirName, dirPath, wslDistro) {
+  const item = {
+    sessionId: meta.sessionId,
+    title: meta.displayName,
+    projectId: dirName,
+    projectDir: meta.projectPath || null,
+    source: 'claude',
+    createdAt: meta.created,
+    lastActiveAt: meta.modified,
+    messageCount: meta.messageCount,
+    tags: meta.tags,
+    isFavorite: meta.isFavorite,
+    resumeCommand: `claude --resume ${meta.sessionId}`,
+    sourcePath: path.join(dirPath, meta.sessionId + '.jsonl'),
+  };
+  if (wslDistro) item.wslDistro = wslDistro;
+  if (meta._lite && !meta._fromCache) item.lite = true;
+  return item;
+}
+
+/**
+ * @param {{ lite?: boolean, sourceFilter?: string }} opts
+ * @returns {Array}
+ */
+function buildUnifiedSessions(opts) {
+  const lite = !!(opts && opts.lite);
+  const sourceFilter = opts && opts.sourceFilter;
+  const allSessions = [];
+
+  // --- Claude ---
+  if (!sourceFilter || sourceFilter === 'claude') {
+    const projectDirs = listProjectDirs();
+    for (const { dirName, dirPath } of projectDirs) {
+      const metas = lite ? scanProjectSessionsLite(dirPath) : scanProjectSessions(dirPath);
+      for (const meta of metas) {
+        allSessions.push(claudeMetaToListItem(meta, dirName, dirPath, undefined));
       }
     }
+    const wslDirs = listWslProjectDirs();
+    for (const { dirName, dirPath } of wslDirs) {
+      const metas = lite ? scanProjectSessionsLite(dirPath) : scanProjectSessions(dirPath);
+      const distro = getWslDistroFromDir(dirPath);
+      for (const meta of metas) {
+        allSessions.push(claudeMetaToListItem(meta, dirName, dirPath, distro || undefined));
+      }
+    }
+  }
 
-    // --- Codex sessions ---
-    if (!sourceFilter || sourceFilter === 'codex') {
-      const codexProjects = getCodexProjects();
-      for (const cp of codexProjects) {
-        for (const sess of cp.sessions) {
+  // --- Codex ---
+  if (!sourceFilter || sourceFilter === 'codex') {
+    const codexProjects = getCodexProjects();
+    for (const cp of codexProjects) {
+      for (const sess of cp.sessions) {
+        if (lite) {
+          const sidecar = readSidecarMeta(CODEX_SESSIONS_DIR, sess.sessionId);
+          if (sidecar.isDeleted) continue;
+          const customName = sidecar.customName || null;
+          const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
+          allSessions.push({
+            sessionId: sess.sessionId,
+            title,
+            projectId: cp.projectId,
+            projectDir: cp.projectPath || null,
+            source: 'codex',
+            createdAt: null,
+            lastActiveAt: sess.modified || null,
+            messageCount: 0,
+            tags: sidecar.tags || [],
+            isFavorite: !!sidecar.isFavorite,
+            resumeCommand: `codex resume ${sess.sessionId}`,
+            sourcePath: sess.filePath,
+            lite: true,
+          });
+        } else {
           const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName);
           if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
           allSessions.push({
@@ -1600,12 +1626,34 @@ app.get('/api/sessions', (req, res) => {
         }
       }
     }
+  }
 
-    // --- OpenCode sessions ---
-    if (!sourceFilter || sourceFilter === 'opencode') {
-      const opencodeProjects = getOpenCodeProjects();
-      for (const op of opencodeProjects) {
-        for (const sess of op.sessions) {
+  // --- OpenCode ---
+  if (!sourceFilter || sourceFilter === 'opencode') {
+    const opencodeProjects = getOpenCodeProjects();
+    for (const op of opencodeProjects) {
+      for (const sess of op.sessions) {
+        if (lite) {
+          const sidecar = readOpenCodeSidecarMeta(sess.sessionId);
+          if (sidecar.isDeleted) continue;
+          const customName = sidecar.customName || null;
+          const title = customName || sess.title || shortSessionTitle(sess.sessionId);
+          allSessions.push({
+            sessionId: sess.sessionId,
+            title,
+            projectId: op.projectId,
+            projectDir: op.projectPath || null,
+            source: 'opencode',
+            createdAt: sess.created || null,
+            lastActiveAt: sess.modified || null,
+            messageCount: 0,
+            tags: sidecar.tags || [],
+            isFavorite: !!sidecar.isFavorite,
+            resumeCommand: `opencode -s ${sess.sessionId}`,
+            sourcePath: null,
+            lite: true,
+          });
+        } else {
           const meta = extractOpenCodeSessionMeta(op.projectId, sess);
           if (!meta || meta.isDeleted) continue;
           allSessions.push({
@@ -1620,20 +1668,25 @@ app.get('/api/sessions', (req, res) => {
             tags: meta.tags,
             isFavorite: meta.isFavorite,
             resumeCommand: `opencode -s ${meta.sessionId}`,
-            sourcePath: null, // OpenCode uses SQLite, no file path
+            sourcePath: null,
           });
         }
       }
     }
+  }
 
-    // Sort: favorites first, then by lastActiveAt descending
-    allSessions.sort((a, b) => {
-      if (a.isFavorite !== b.isFavorite) return a.isFavorite ? -1 : 1;
-      const aTs = a.lastActiveAt || a.createdAt || '';
-      const bTs = b.lastActiveAt || b.createdAt || '';
-      return bTs.localeCompare(aTs);
-    });
+  return sortUnifiedSessions(allSessions);
+}
 
+// ---------------------------------------------------------------------------
+// 1b. GET /api/sessions — Unified session listing across all data sources
+// ---------------------------------------------------------------------------
+app.get('/api/sessions', (req, res) => {
+  try {
+    const sourceFilter = req.query.source;
+    const liteRaw = req.query.lite;
+    const lite = liteRaw === '1' || liteRaw === 'true';
+    const allSessions = buildUnifiedSessions({ lite, sourceFilter });
     res.json(allSessions);
   } catch (err) {
     console.error('[api/sessions] Error:', err.message);
