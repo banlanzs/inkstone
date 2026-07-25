@@ -240,6 +240,77 @@ function scanProjectSessions(projectDir) {
   return sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
 }
 
+function shortSessionTitle(sessionId) {
+  if (!sessionId) return 'Untitled';
+  return sessionId.length > 8 ? sessionId.substring(0, 8) : sessionId;
+}
+
+/**
+ * Lite scan: readdir + stat + sidecar only. No full JSONL read.
+ * Returns same meta shape subset as extractSessionMeta for list mapping.
+ */
+function scanProjectSessionsLite(projectDir) {
+  let files;
+  try {
+    files = fs.readdirSync(projectDir).filter(f => f.endsWith('.jsonl'));
+  } catch {
+    return [];
+  }
+
+  const sessions = [];
+  for (const file of files) {
+    const sessionId = file.replace(/\.jsonl$/, '');
+    const filePath = path.join(projectDir, file);
+    let stat;
+    try { stat = fs.statSync(filePath); } catch { continue; }
+
+    const cacheKey = filePath;
+    const sidecarPath = path.join(projectDir, 'session-meta', `${sessionId}.json`);
+    let sidecarMtime = 0;
+    try { sidecarMtime = fs.statSync(sidecarPath).mtimeMs; } catch { /* no sidecar */ }
+
+    const cached = sessionCache.get(cacheKey);
+    if (cached && cached.mtime === stat.mtimeMs && cached.sidecarMtime === sidecarMtime && cached.data) {
+      const d = cached.data;
+      if (d.messageCount > 0 && !d.isDeleted && !d.isInternal) {
+        sessions.push(Object.assign({}, d, { _fromCache: true }));
+      }
+      continue;
+    }
+
+    const sidecar = readSidecarMeta(projectDir, sessionId);
+    if (sidecar.isDeleted) continue;
+
+    const customName = sidecar.customName || null;
+    const modified = stat.mtime.toISOString();
+    let created = null;
+    try {
+      if (stat.birthtime && !isNaN(stat.birthtime.getTime()) && stat.birthtime.getTime() > 0) {
+        created = stat.birthtime.toISOString();
+      }
+    } catch { /* ignore */ }
+
+    sessions.push({
+      sessionId,
+      firstPrompt: 'No prompt',
+      customName,
+      displayName: customName || shortSessionTitle(sessionId),
+      messageCount: 0,
+      created,
+      modified,
+      gitBranch: null,
+      projectPath: null,
+      tags: sidecar.tags || [],
+      isFavorite: !!sidecar.isFavorite,
+      isDeleted: false,
+      isInternal: false,
+      _lite: true,
+    });
+  }
+
+  return sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
+}
+
 // ---------------------------------------------------------------------------
 // Get real project path by scanning jsonl files for cwd field
 // ---------------------------------------------------------------------------
