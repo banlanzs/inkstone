@@ -35,6 +35,11 @@ window.ChatView = (function () {
   let chatSearchWholeWordBtn;
   let chatSearchRegexBtn;
 
+  var COPY_BTN_HTML =
+    '<button class="btn-copy-msg" title="Copy">' +
+      '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>' +
+    '</button>';
+
   /**
    * Initialize the chat-view module: cache DOM elements, bind listeners.
    */
@@ -161,9 +166,7 @@ window.ChatView = (function () {
           '<div class="turn-header">' +
             '<span class="message-role user">User</span>' +
             '<span class="message-time">' + escapeHtml(timeStr) + '</span>' +
-            '<button class="btn-copy-msg" title="Copy">' +
-              '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>' +
-            '</button>' +
+            COPY_BTN_HTML +
           '</div>' +
           '<div class="turn-body user-body">' + renderMarkdown(text) + '</div>';
         var copyBtn = div.querySelector('.btn-copy-msg');
@@ -185,8 +188,17 @@ window.ChatView = (function () {
           '<div class="turn-header">' +
             '<span class="message-role assistant">' + escapeHtml(currentModel) + '</span>' +
             '<span class="message-time">' + escapeHtml(timeStr) + '</span>' +
+            (msgText && msgText.trim() ? COPY_BTN_HTML : '') +
           '</div>' +
           '<div class="turn-body assistant-body">' + renderMarkdown(msgText) + '</div>';
+        if (msgText && msgText.trim()) {
+          var copyBtn = div.querySelector('.btn-copy-msg');
+          if (copyBtn) {
+            (function (t) {
+              copyBtn.addEventListener('click', function () { copyToClipboard(t); });
+            })(msgText);
+          }
+        }
         messagesContainer.appendChild(div);
 
       } else if (p.type === 'agent_reasoning') {
@@ -262,38 +274,14 @@ window.ChatView = (function () {
       div.className = 'message-turn';
       div.dataset.role = msg.role;
 
-      var headerHtml = '<div class="turn-header">';
-      if (isUser) {
-        headerHtml += '<span class="message-role user">User</span>';
-      } else {
-        headerHtml += '<span class="message-role assistant">' + escapeHtml(modelStr || 'assistant') + '</span>';
-      }
-      headerHtml += '<span class="message-time">' + escapeHtml(timeStr) + '</span>';
-
-      // Add token info for assistant messages
-      if (!isUser && msg.tokens) {
-        var tokenStr = formatNumber(msg.tokens.output || 0) + ' tokens';
-        if (msg.tokens.reasoning) {
-          tokenStr += ' (' + formatNumber(msg.tokens.reasoning) + ' reasoning)';
-        }
-        headerHtml += '<span class="token-info">' + escapeHtml(tokenStr) + '</span>';
-      }
-
-      if (isUser) {
-        headerHtml += '<button class="btn-copy-msg" title="Copy">' +
-          '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>' +
-          '</button>';
-      }
-      headerHtml += '</div>';
-
-      // Render parts
+      // Accumulate text parts for copy (user + assistant; no reasoning/tool)
+      var textForCopy = '';
       var bodyHtml = '<div class="turn-body ' + (isUser ? 'user-body' : 'assistant-body') + '">';
-      var userTextForCopy = '';
 
       (msg.parts || []).forEach(function (part) {
         if (part.type === 'text' && part.text) {
           bodyHtml += renderMarkdown(part.text);
-          if (isUser) userTextForCopy += part.text;
+          textForCopy += part.text;
         } else if (part.type === 'reasoning' && part.text) {
           var preview = part.text.substring(0, 100).replace(/\n/g, ' ');
           bodyHtml += '<div class="thinking-block">' +
@@ -319,15 +307,38 @@ window.ChatView = (function () {
       });
 
       bodyHtml += '</div>';
+
+      var headerHtml = '<div class="turn-header">';
+      if (isUser) {
+        headerHtml += '<span class="message-role user">User</span>';
+      } else {
+        headerHtml += '<span class="message-role assistant">' + escapeHtml(modelStr || 'assistant') + '</span>';
+      }
+      headerHtml += '<span class="message-time">' + escapeHtml(timeStr) + '</span>';
+
+      // Add token info for assistant messages
+      if (!isUser && msg.tokens) {
+        var tokenStr = formatNumber(msg.tokens.output || 0) + ' tokens';
+        if (msg.tokens.reasoning) {
+          tokenStr += ' (' + formatNumber(msg.tokens.reasoning) + ' reasoning)';
+        }
+        headerHtml += '<span class="token-info">' + escapeHtml(tokenStr) + '</span>';
+      }
+
+      if (textForCopy && textForCopy.trim()) {
+        headerHtml += COPY_BTN_HTML;
+      }
+      headerHtml += '</div>';
+
       div.innerHTML = headerHtml + bodyHtml;
 
-      // Bind copy button
-      if (isUser && userTextForCopy) {
+      // Bind copy button (raw Markdown text only)
+      if (textForCopy && textForCopy.trim()) {
         var copyBtn = div.querySelector('.btn-copy-msg');
         if (copyBtn) {
           (function (t) {
             copyBtn.addEventListener('click', function () { copyToClipboard(t); });
-          })(userTextForCopy);
+          })(textForCopy);
         }
       }
 
@@ -531,9 +542,7 @@ window.ChatView = (function () {
       '<div class="turn-header">' +
         '<span class="message-role user">User</span>' +
         '<span class="message-time">' + escapeHtml(timeStr) + '</span>' +
-        '<button class="btn-copy-msg" title="Copy">' +
-          '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>' +
-        '</button>' +
+        (rawText.trim() ? COPY_BTN_HTML : '') +
       '</div>' +
       '<div class="turn-body user-body">' + renderMarkdown(rawText) + '</div>';
 
@@ -607,17 +616,7 @@ window.ChatView = (function () {
     var totalOutputTokens = (msg.usage && msg.usage.output_tokens) ? msg.usage.output_tokens : 0;
     var tokenStr = totalOutputTokens ? formatNumber(totalOutputTokens) + ' tokens' : '';
 
-    var headerHtml =
-      '<div class="turn-header">' +
-        '<span class="message-role assistant">' + escapeHtml(modelName) + '</span>' +
-        '<span class="message-time">' + escapeHtml(timeStr) + '</span>' +
-        (tokenStr ? '<span class="token-info">' + tokenStr + '</span>' : '') +
-        '<button class="btn-copy-msg" title="Copy">' +
-          '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>' +
-        '</button>' +
-      '</div>';
-
-    // Collect plain text for copy + collapse
+    // Collect plain text for copy + collapse (text blocks only)
     var plainTextParts = [];
     if (msg.blocks && msg.blocks.length > 0) {
       for (var bi = 0; bi < msg.blocks.length; bi++) {
@@ -625,6 +624,14 @@ window.ChatView = (function () {
       }
     }
     var plainText = plainTextParts.join('\n');
+
+    var headerHtml =
+      '<div class="turn-header">' +
+        '<span class="message-role assistant">' + escapeHtml(modelName) + '</span>' +
+        '<span class="message-time">' + escapeHtml(timeStr) + '</span>' +
+        (tokenStr ? '<span class="token-info">' + tokenStr + '</span>' : '') +
+        (plainText.trim() ? COPY_BTN_HTML : '') +
+      '</div>';
 
     var bodyHtml = '<div class="turn-body assistant-body">';
     if (msg.blocks && msg.blocks.length > 0) {
@@ -645,14 +652,16 @@ window.ChatView = (function () {
 
     div.innerHTML = headerHtml + bodyHtml;
 
-    // Copy button
-    var copyBtn = div.querySelector('.btn-copy-msg');
-    if (copyBtn) {
-      (function (text) {
-        copyBtn.addEventListener('click', function () {
-          copyToClipboard(text);
-        });
-      })(plainText);
+    // Copy button (Markdown source only; hidden when no text)
+    if (plainText.trim()) {
+      var copyBtn = div.querySelector('.btn-copy-msg');
+      if (copyBtn) {
+        (function (text) {
+          copyBtn.addEventListener('click', function () {
+            copyToClipboard(text);
+          });
+        })(plainText);
+      }
     }
 
     // Long message collapse for assistant text
