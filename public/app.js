@@ -222,15 +222,42 @@
   // Unified session list loading
   // =========================================================================
 
+  var _sessionsLoadGen = 0;
+
   async function loadAllSessions() {
+    var gen = ++_sessionsLoadGen;
     try {
-      var sessions = await api('/api/sessions');
-      state.allSessions = sessions;
+      var liteSessions = await api('/api/sessions?lite=1');
+      if (gen !== _sessionsLoadGen) return;
+      state.allSessions = liteSessions || [];
       applyFilters();
-      showToast('Loaded ' + sessions.length + ' sessions');
+      showToast('Loaded ' + state.allSessions.length + ' sessions');
+
+      try {
+        var fullSessions = await api('/api/sessions');
+        if (gen !== _sessionsLoadGen) return;
+        state.allSessions = fullSessions || [];
+        applyFilters();
+      } catch (fullErr) {
+        console.error('Failed to load full sessions:', fullErr);
+        if (gen === _sessionsLoadGen) {
+          showToast('完整信息加载失败');
+        }
+      }
     } catch (err) {
       console.error('Failed to load sessions:', err);
-      showToast('Failed to load sessions');
+      if (gen !== _sessionsLoadGen) return;
+      // lite 失败时尝试 full 兜底
+      try {
+        var fallback = await api('/api/sessions');
+        if (gen !== _sessionsLoadGen) return;
+        state.allSessions = fallback || [];
+        applyFilters();
+        showToast('Loaded ' + state.allSessions.length + ' sessions');
+      } catch (err2) {
+        console.error('Failed to load sessions (fallback):', err2);
+        if (gen === _sessionsLoadGen) showToast('Failed to load sessions');
+      }
     }
   }
 
