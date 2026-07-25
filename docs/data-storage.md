@@ -213,6 +213,11 @@ const XML_STRIP_TAGS = [
 3. 与缓存中的 mtime 比较，一致则直接返回缓存数据
 4. 不一致则重新解析 JSONL + sidecar，更新缓存
 
+**lite 路径与缓存：**
+- `scanProjectSessionsLite()` 使用 `stat` + sidecar 构造占位 meta，**不**整文件解析 JSONL
+- 若 `sessionCache` 命中且 mtime/sidecar 有效：直接复用完整 meta（`_fromCache`），列表项等同 full 质量，不标 `lite: true`
+- lite 占位结果（`_lite: true`）**不**写入 `sessionCache`，避免用不完整数据污染缓存；仅 full 路径（`scanProjectSessions` / extract\*）更新缓存
+
 **注意：** 统计 API (`/api/stats`) 和搜索 API (`/api/search`) 不使用此缓存，每次请求都完整扫描文件。
 
 **Codex 缓存：**
@@ -230,9 +235,11 @@ const XML_STRIP_TAGS = [
 | 后端 | server.js | `readSidecarMeta()`, `writeSidecarMeta()` |
 | 后端 | server.js | `extractSessionMeta()` — 含 `isInternal` 标志 |
 | 后端 | server.js | `scanProjectSessions()` - 含缓存逻辑 + 内部会话过滤 |
+| 后端 | server.js | `scanProjectSessionsLite()` - lite 列表：stat + sidecar，cache 命中复用完整 meta |
+| 后端 | server.js | `buildUnifiedSessions()` - 统一列表聚合（lite / full） |
 | 后端 | server.js | `getProjectPath()` |
 | 后端 | server.js | `parseSessionMessages()`, `formatUserMessage()`, `formatAssistantMessage()` |
-| 后端 | server.js | `GET /api/sessions` — 跨源聚合，含 `resumeCommand` / `sourcePath` |
+| 后端 | server.js | `GET /api/sessions` — 跨源聚合，支持 `?lite=1`，含 `resumeCommand` / `sourcePath` |
 | 后端 | server.js | `listWslProjectDirs()` — 扫描 WSL 发行版中的 Claude 项目目录（30s TTL 缓存） |
 | 后端 | server.js | `normalizeWslProjectPath()` — WSL Linux 路径转 Windows WSL 路径 |
 | 后端 | server.js | `getWslDistroFromDir()` — 从目录路径提取 WSL 发行版名（非 WSL 返回 null） |

@@ -81,15 +81,21 @@
 
 ### 消息复制
 
-用户消息（User turn）的 header 右侧有一个复制按钮（剪贴板图标），hover 时显示，点击复制该条消息的原始文本到剪贴板。
+User 与 Assistant（有文本内容时）的 header 右侧均有复制按钮（剪贴板图标），hover 时显示，点击复制该条消息的原始文本到剪贴板。
 
 **行为：**
 - 按钮默认隐藏（`opacity: 0`），鼠标悬停 `.message-turn` 时显示
+- **User**：复制原始文本（`msg.text` / 用户消息正文）
+- **Assistant**：复制原始 Markdown（仅 text blocks / Codex `agent_message` / OpenCode text parts），**不含** thinking、reasoning、tool 内容
+- 无文本内容时不渲染复制按钮（纯 tool / 纯 thinking 等）
 - 点击后通过 `navigator.clipboard.writeText` 复制，不支持时 fallback 到 `execCommand('copy')`
 - 复制成功显示 Toast "Copied!"
 
 **涉及的代码：**
-- `chat-view.js:createUserTurn()` — 渲染复制按钮 + 绑定点击事件
+- `chat-view.js:createUserTurn()` — User 复制按钮
+- `chat-view.js:createAssistantTurn()` — Claude Assistant 复制（拼接 `type === 'text'` blocks）
+- `chat-view.js:renderCodex()` — Codex `agent_message` 复制
+- `chat-view.js:renderOpenCode()` — OpenCode text parts 复制
 - `chat-view.js:copyToClipboard()` / `fallbackCopy()` — 剪贴板操作
 - `style.css:.btn-copy-msg` — 按钮样式（hover 显示 + 高亮）
 
@@ -188,8 +194,9 @@
 | 前端 | public/modules/chat-view.js | `render()` - 渲染消息列表 |
 | 前端 | public/modules/chat-view.js | `loadMore()` - 加载更多消息 |
 | 前端 | public/modules/chat-view.js | `getMessagesForExport()` - 导出用数据 |
-| 前端 | public/modules/chat-view.js | `createUserTurn()` |
-| 前端 | public/modules/chat-view.js | `createAssistantTurn()` |
+| 前端 | public/modules/chat-view.js | `createUserTurn()` — User 复制 |
+| 前端 | public/modules/chat-view.js | `createAssistantTurn()` — Assistant 复制 Markdown |
+| 前端 | public/modules/chat-view.js | `renderCodex()`, `renderOpenCode()` — 各源消息渲染 + 复制 |
 | 前端 | public/modules/chat-view.js | `createThinkingBlock()`, `createToolBlock()` |
 | 前端 | public/modules/chat-view.js | `bindToggleEvents()` |
 | 前端 | public/modules/chat-view.js | `openSearch()`, `closeSearch()`, `executeSearch()`, `goToMatch()` - 会话内搜索 |
@@ -240,7 +247,7 @@
 - [ ] 初始加载时 ChatView 和 App 的滚动行为冲突
 - [ ] thinking 和 tool_use 的内容没有 Markdown 渲染
 - [x] ~~没有消息搜索（在当前对话中搜索）~~ — 已实现会话内搜索
-- [ ] 没有消息复制按钮
+- [x] ~~没有消息复制按钮~~ — User + Assistant（有文本时）均可复制原始 Markdown
 - [ ] 分页加载没有 loading 状态提示
 
 ### 最近优化记录 (Recent Updates)

@@ -46,6 +46,7 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
 | 参数 | 位置 | 说明 |
 |------|------|------|
 | `source` | Query | 可选。按数据源过滤：`claude` / `codex` / `opencode` |
+| `lite` | Query | 可选。`1` / `true` 启用轻量扫描（不完整解析 JSONL）；缺省或其它值为完整模式 |
 
 ### 响应
 
@@ -63,7 +64,8 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
     "tags": ["算法", "重要"],
     "isFavorite": true,
     "resumeCommand": "claude --resume abc123-def456",
-    "sourcePath": "/Users/username/.claude/projects/-Users-username-myproject/abc123-def456.jsonl"
+    "sourcePath": "/Users/username/.claude/projects/-Users-username-myproject/abc123-def456.jsonl",
+    "lite": true
   }
 ]
 ```
@@ -77,12 +79,13 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
 | `source` | string | 数据来源：`"claude"` / `"codex"` / `"opencode"` |
 | `createdAt` | string\|null | 最早时间戳 |
 | `lastActiveAt` | string\|null | 最晚时间戳 |
-| `messageCount` | number | 消息数量 |
+| `messageCount` | number | 消息数量（lite 占位时可能为 `0`） |
 | `tags` | string[] | 标签列表（从 sidecar 获取） |
 | `isFavorite` | boolean | 是否收藏 |
 | `resumeCommand` | string | 恢复会话的 CLI 命令（`claude --resume` / `codex resume` / `opencode -s`） |
 | `sourcePath` | string\|null | JSONL 文件路径（OpenCode 为 `null`，因使用 SQLite） |
 | `wslDistro` | string\|undefined | WSL 发行版名（仅 WSL Claude 会话存在） |
+| `lite` | boolean\|undefined | 为 `true` 表示该项为 lite 占位（未完整解析）；完整质量或 cache 命中时不返回 / 不为 true |
 
 ### 排序
 
@@ -91,16 +94,24 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
 ### 实现细节
 
 - 分别扫描 Claude（含 WSL）、Codex、OpenCode 三个数据源
-- 复用已有的 `scanProjectSessions()`、`getCodexProjects()`、`getOpenCodeProjects()` 等函数
-- 已删除（`isDeleted`）和空（`messageCount === 0`）的会话被过滤
+- 由 `buildUnifiedSessions({ lite, sourceFilter })` 聚合；完整模式复用 `scanProjectSessions()` / `extractCodexSessionMeta()` / `extractOpenCodeSessionMeta()` 等
+- **lite 模式**（`?lite=1`）：
+  - Claude：`scanProjectSessionsLite()` — 仅 `stat` + sidecar，**不**调用 `extractSessionMeta`（不整文件读 JSONL）
+  - Codex：sidecar + 会话文件基础信息，**不**调用 `extractCodexSessionMeta`
+  - OpenCode：sidecar + SQLite 会话行，**跳过** per-session `COUNT(*)`（`extractOpenCodeSessionMeta` 中的 count）
+  - 若 Claude `sessionCache` 已命中且 mtime/sidecar 有效：直接复用完整 meta（等同 full 质量，**不**标 `lite: true`）
+  - lite 占位结果**不**写入不完整缓存；仅 full 路径更新 `sessionCache`
+- 已删除（`isDeleted`）和空（`messageCount === 0`，full 模式）的会话被过滤；lite 阶段可能短暂包含 messageCount 为 0 的占位项
 - 响应为扁平数组，前端通过 `sourceFilter` 下拉做客户端筛选
+- 前端 `loadAllSessions()` 先请求 `?lite=1` 渲染首屏，再请求完整列表静默替换
 
 ### 涉及代码
 
 | 文件 | 函数 |
 |------|------|
 | server.js | `GET /api/sessions` 路由 |
-| server.js | `listProjectDirs()`, `listWslProjectDirs()`, `scanProjectSessions()` |
+| server.js | `buildUnifiedSessions()`, `claudeMetaToListItem()` |
+| server.js | `listProjectDirs()`, `listWslProjectDirs()`, `scanProjectSessions()`, `scanProjectSessionsLite()` |
 | server.js | `getCodexProjects()`, `extractCodexSessionMeta()` |
 | server.js | `getOpenCodeProjects()`, `extractOpenCodeSessionMeta()` |
 

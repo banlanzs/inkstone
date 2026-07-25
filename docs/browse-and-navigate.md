@@ -41,7 +41,17 @@
 
 ### 统一会话列表
 
-左侧面板通过 `GET /api/sessions` 一次拉取跨 Claude / Codex / OpenCode（含 WSL Claude）的全部会话，存入 `state.allSessions`，再经筛选后渲染。
+左侧面板通过两阶段加载拉取跨 Claude / Codex / OpenCode（含 WSL Claude）的全部会话，存入 `state.allSessions`，再经筛选后渲染。
+
+**加载流程：**
+```
+App.loadAllSessions()
+  → GET /api/sessions?lite=1 → applyFilters 渲染 + toast
+  → GET /api/sessions → 替换 state → applyFilters（静默，无 toast）
+```
+
+- lite 失败时回退直接请求完整 `GET /api/sessions`
+- 用 `_sessionsLoadGen` 防止并发刷新乱序覆盖
 
 **会话卡片包含：**
 - **收藏星标**：`.session-star`（收藏为空心/实心星）
@@ -143,13 +153,14 @@
 
 | 位置 | 文件 | 关键函数 |
 |------|------|----------|
-| 前端 | public/app.js | `loadAllSessions()`, `applyFilters()`, `renderSessionList()`, `createSessionCard()` |
+| 前端 | public/app.js | `loadAllSessions()`（lite→full 两阶段）、`applyFilters()`, `renderSessionList()`, `createSessionCard()` |
 | 前端 | public/app.js | `smartTitle()`, `SOURCE_LABELS`, `formatRelativeTime()`, `shortProjectPath()` |
 | 前端 | public/app.js | `openSession()`, `goHome()`, `showView()`, `VIEW_IDS` |
 | 前端 | public/app.js | `refreshCurrentView()`, `setupVisibilityRefresh()`, `initSplitter()` |
 | 前端 | public/modules/router.js | `Router` 模块全部 |
 | 前端 | public/index.html | `#topNav`, `#mainContainer`, `#sessionPanel`, `#splitter`, `#detailPanel` |
-| 后端 | server.js | `GET /api/sessions` |
+| 后端 | server.js | `GET /api/sessions`（支持 `?lite=1`） |
+| 后端 | server.js | `buildUnifiedSessions()`, `scanProjectSessionsLite()`, `scanProjectSessions()` |
 | 后端 | server.js | `GET /api/projects`（仍保留，供统计等场景） |
 | 后端 | server.js | `GET /api/projects/:pid/sessions-full`（仍保留） |
 

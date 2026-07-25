@@ -130,11 +130,13 @@ server.js
 ```
 页面加载 → App.init()
   → loadAllSessions()
-    → fetch GET /api/sessions
-      → 聚合 Claude + Codex + OpenCode（含 WSL）
-      → 排序（收藏优先，lastActiveAt 降序）
-    → state.allSessions = sessions
-    → applyFilters() → renderSessionList()
+    → GET /api/sessions?lite=1
+      → buildUnifiedSessions({ lite: true })（stat + sidecar，跳过完整 JSONL 解析）
+      → state.allSessions = liteSessions
+      → applyFilters() → renderSessionList() + toast
+    → GET /api/sessions（full）
+      → buildUnifiedSessions({ lite: false })（完整 extract + 缓存）
+      → 替换 state.allSessions → applyFilters()（静默）
   → Router.init() → 解析 hash → handleRoute()
 ```
 
