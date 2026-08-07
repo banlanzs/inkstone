@@ -15,12 +15,18 @@
   ],
   "scripts": {
     "start": "node server.js",
-    "build": "pkg . --targets node18-macos-arm64,node18-macos-x64,node18-linux-x64,node18-win-x64 --output dist/cli-history-hub",
+    "build": "node scripts/build-win.js",
+    "build:win": "node scripts/build-win.js",
+    "build:mac": "pkg . --targets node18-macos-arm64,node18-macos-x64 --output dist/cli-history-hub-mac",
+    "build:linux": "pkg . --targets node18-linux-x64 --output dist/cli-history-hub-linux",
+    "build:all": "pkg . --targets node18-macos-arm64,node18-macos-x64,node18-linux-x64,node18-win-x64 --output dist/cli-history-hub",
+    "vendor:native": "node scripts/vendor-native.js",
     "build:portable": "ncc build server.js -o dist/ncc && node scripts/build-portable.js"
   },
   "pkg": {
     "assets": [
-      "public/**/*"
+      "public/**/*",
+      "node_modules/better-sqlite3/build/Release/*.node"
     ]
   },
   "keywords": [
