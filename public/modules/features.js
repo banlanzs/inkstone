@@ -1,5 +1,5 @@
 /**
- * features.js - Export, favorites, tags, and rename for CLI History Hub
+ * features.js - Export, favorites, tags, and rename for Inkstone
  *
  * Handles export to Markdown/JSON/clipboard (#4), favorite toggling (#6),
  * tag management (#7), and session renaming.

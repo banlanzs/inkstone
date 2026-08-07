@@ -2,7 +2,7 @@
 
 ## 概述
 
-CLI History Hub 是一个本地 Web 应用，用于浏览和管理 Claude Code CLI、OpenAI Codex CLI、OpenCode CLI、Reasonix 和 Oh My PI (omp) 产生的对话历史。采用 Node.js + Express 后端 + 原生 JS 前端的轻量架构，无数据库依赖（OpenCode 除外），支持五数据源。
+Inkstone 是一个本地 Web 应用，用于浏览和管理 Claude Code CLI、OpenAI Codex CLI、OpenCode CLI、Reasonix 和 Oh My PI (omp) 产生的对话历史。采用 Node.js + Express 后端 + 原生 JS 前端的轻量架构，无数据库依赖（OpenCode 除外），支持五数据源。
 
 ## 关联功能
 
@@ -30,7 +30,7 @@ CLI History Hub 是一个本地 Web 应用，用于浏览和管理 Claude Code C
 ## 项目文件结构
 
 ```
-claude-history-viewer/
+inkstone/
   server.js                   # 后端：Express 服务器 + API 端点 + 数据解析逻辑
   package.json                # 项目配置，只有 express 一个依赖
   public/                     # 前端静态文件

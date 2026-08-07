@@ -4389,12 +4389,12 @@ function openTerminalWithCommand(projectPath, command, wslDistro) {
     if (wslDistro) {
       // WSL：通过 wsl.exe 进入发行版，--cd 切到 Linux 工作目录后执行命令；cmd /k 保持窗口
       const wslCmd = `wsl.exe -d ${wslDistro} --cd "${projectPath}" -- ${command}`;
-      exec(`start "CLI History Hub" cmd /k "${wslCmd}"`, { windowsHide: false });
+      exec(`start "Inkstone" cmd /k "${wslCmd}"`, { windowsHide: false });
       return;
     }
     // Windows：使用 start 命令打开新窗口并执行命令
     // 直接使用 start 命令，不需要嵌套 cmd.exe
-    const cmd = `start "CLI History Hub" cmd /k "cd /d "${projectPath}" && ${command}"`;
+    const cmd = `start "Inkstone" cmd /k "cd /d "${projectPath}" && ${command}"`;
     exec(cmd, { windowsHide: false });
   } else if (platform === 'darwin') {
     // macOS：用 osascript 调用 Terminal.app 执行脚本
@@ -4904,7 +4904,7 @@ function buildOmpMarkdown(sid) {
 // Start server
 // ===========================================================================
 app.listen(PORT, () => {
-  console.log(`CLI History Hub running at http://localhost:${PORT}`);
+  console.log(`Inkstone running at http://localhost:${PORT}`);
   console.log(`Reading data from: ${CLAUDE_DIR}`);
   if (fs.existsSync(CODEX_DIR)) {
     console.log(`Reading Codex data from: ${CODEX_DIR}`);

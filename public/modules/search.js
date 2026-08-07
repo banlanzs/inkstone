@@ -1,5 +1,5 @@
 /**
- * search.js - Global full-text search for CLI History Hub
+ * search.js - Global full-text search for Inkstone
  *
  * Provides a search modal (Cmd+K / Ctrl+K) that queries the backend
  * and displays results with highlighted match context.

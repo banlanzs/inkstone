@@ -1,5 +1,5 @@
 /**
- * chat-view.js - Conversation message rendering for CLI History Hub
+ * chat-view.js - Conversation message rendering for Inkstone
  *
  * Renders user and assistant message turns in the chat detail view.
  * Handles merged assistant turns (#9) and lazy loading / pagination (#8).

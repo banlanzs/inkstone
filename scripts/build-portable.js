@@ -5,7 +5,7 @@ const path = require('path');
 const { execSync } = require('child_process');
 
 const DIST_DIR = path.join(__dirname, '..', 'dist');
-const PORTABLE_DIR = path.join(DIST_DIR, 'cli-history-hub-portable');
+const PORTABLE_DIR = path.join(DIST_DIR, 'inkstone-portable');
 
 // Clean and create output directory
 if (fs.existsSync(PORTABLE_DIR)) {
@@ -28,8 +28,8 @@ console.log('  Creating start scripts...');
 
 // Windows
 fs.writeFileSync(path.join(PORTABLE_DIR, 'start.bat'), `@echo off
-title CLI History Hub
-echo Starting CLI History Hub...
+title Inkstone
+echo Starting Inkstone...
 echo Open http://localhost:3456 in your browser
 echo Press Ctrl+C to stop
 node index.js
@@ -37,7 +37,7 @@ node index.js
 
 // Unix
 fs.writeFileSync(path.join(PORTABLE_DIR, 'start.sh'), `#!/bin/bash
-echo "Starting CLI History Hub..."
+echo "Starting Inkstone..."
 echo "Open http://localhost:3456 in your browser"
 echo "Press Ctrl+C to stop"
 node index.js
@@ -45,7 +45,7 @@ node index.js
 fs.chmodSync(path.join(PORTABLE_DIR, 'start.sh'), '755');
 
 // 3. Create README
-fs.writeFileSync(path.join(PORTABLE_DIR, 'README.md'), `# CLI History Hub - Portable
+fs.writeFileSync(path.join(PORTABLE_DIR, 'README.md'), `# Inkstone - Portable
 
 ## Quick Start
 
@@ -93,4 +93,4 @@ console.log(`\nDone! Portable package created at:`);
 console.log(`  ${PORTABLE_DIR}`);
 console.log(`  Size: ${sizeMB} MB`);
 console.log(`\nTo create a zip archive, run:`);
-console.log(`  Compress-Archive -Path "${PORTABLE_DIR}" -DestinationPath "${path.join(DIST_DIR, 'cli-history-hub-portable.zip')}"`);
+console.log(`  Compress-Archive -Path "${PORTABLE_DIR}" -DestinationPath "${path.join(DIST_DIR, 'inkstone-portable.zip')}"`);

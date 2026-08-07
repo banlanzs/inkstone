@@ -32,7 +32,7 @@
 
 ### 返回首页
 
-点击顶部导航品牌名（`#homeBtn`，文案 "CLI History Hub"）可返回 Welcome 首页（`#/`），清除当前选中会话，并取消所有 `.nav-btn` 高亮。
+点击顶部导航品牌名（`#homeBtn`，文案 "Inkstone"）可返回 Welcome 首页（`#/`），清除当前选中会话，并取消所有 `.nav-btn` 高亮。
 
 **涉及的代码：**
 - `index.html`：`#homeBtn`（`.brand`）

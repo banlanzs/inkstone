@@ -1,10 +1,10 @@
 {
-  "name": "cli-history-hub",
+  "name": "inkstone",
   "version": "1.4.1",
   "description": "Browse and manage conversation history from Claude Code, Codex CLI, and OpenCode",
   "main": "server.js",
   "bin": {
-    "cli-history-hub": "./bin/cli.js"
+    "inkstone": "./bin/cli.js"
   },
   "files": [
     "bin/",
@@ -17,9 +17,9 @@
     "start": "node server.js",
     "build": "node scripts/build-win.js",
     "build:win": "node scripts/build-win.js",
-    "build:mac": "pkg . --targets node18-macos-arm64,node18-macos-x64 --output dist/cli-history-hub-mac",
-    "build:linux": "pkg . --targets node18-linux-x64 --output dist/cli-history-hub-linux",
-    "build:all": "pkg . --targets node18-macos-arm64,node18-macos-x64,node18-linux-x64,node18-win-x64 --output dist/cli-history-hub",
+    "build:mac": "pkg . --targets node18-macos-arm64,node18-macos-x64 --output dist/inkstone-mac",
+    "build:linux": "pkg . --targets node18-linux-x64 --output dist/inkstone-linux",
+    "build:all": "pkg . --targets node18-macos-arm64,node18-macos-x64,node18-linux-x64,node18-win-x64 --output dist/inkstone",
     "vendor:native": "node scripts/vendor-native.js",
     "build:portable": "ncc build server.js -o dist/ncc && node scripts/build-portable.js"
   },
@@ -48,9 +48,9 @@
   "license": "CC-BY-NC-SA-4.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/nameIsNoPublic/cli-history-hub.git"
+    "url": "https://github.com/banlanzs/inkstone.git"
   },
-  "homepage": "https://github.com/nameIsNoPublic/cli-history-hub",
+  "homepage": "https://github.com/banlanzs/inkstone",
   "dependencies": {
     "adm-zip": "^0.6.0",
     "archiver": "^8.0.0",

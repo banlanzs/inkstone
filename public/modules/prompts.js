@@ -1,5 +1,5 @@
 /**
- * prompts.js - Prompt Library for CLI History Hub
+ * prompts.js - Prompt Library for Inkstone
  *
  * Renders user prompts across multiple dimensions (Global, Project, Session).
  * Exposes window.Prompts

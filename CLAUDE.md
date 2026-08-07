@@ -2,7 +2,7 @@
 
 ## 项目概述
 
-CLI History Hub — 本地 Web 应用，浏览和管理 Claude Code CLI 和 OpenAI Codex CLI 的对话历史。
+Inkstone — 本地 Web 应用，浏览和管理 Claude Code CLI 和 OpenAI Codex CLI 的对话历史。
 Node.js + Express 后端，原生 JS 前端，无数据库，直接读取 `~/.claude/projects/` 和 `~/.codex/sessions/` 下的 JSONL 文件。
 
 ## 启动命令

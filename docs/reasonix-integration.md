@@ -119,9 +119,9 @@ Reasonix Go 版（v1.8.1+）的会话存储位置（可通过 `REASONIX_HOME` / 
 
 ```json
 {
-  "id": "reasonix:d--documents-dev-repo-cli-history-hub",
-  "name": "D:\\Documents\\Dev-Repo\\cli-history-hub",
-  "shortName": "D:\\Documents\\Dev-Repo\\cli-history-hub",
+  "id": "reasonix:d--documents-dev-repo-inkstone",
+  "name": "D:\\Documents\\Dev-Repo\\inkstone",
+  "shortName": "D:\\Documents\\Dev-Repo\\inkstone",
   "sessionCount": 3,
   "source": "reasonix"
 }

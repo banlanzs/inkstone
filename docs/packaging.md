@@ -6,7 +6,7 @@
 npm publish
 ```
 
-用户安装：`npm install -g cli-history-hub`
+用户安装：`npm install -g inkstone`
 
 ## 便携包打包
 
@@ -14,7 +14,7 @@ npm publish
 npm run build:portable
 ```
 
-输出：`dist/cli-history-hub-portable.zip`（约 1.3 MB）
+输出：`dist/inkstone-portable.zip`（约 1.3 MB）
 
 使用方式：
 - Windows：双击 `start.bat`

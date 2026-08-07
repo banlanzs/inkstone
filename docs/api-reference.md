@@ -2,7 +2,7 @@
 
 ## 概述
 
-CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.js` 中。所有接口返回 JSON 格式数据，错误时返回 `{ error: string }`。其中 `GET /api/sessions` 为双栏布局下的统一会话列表入口，其余项目/会话级端点保留供详情页、统计、导出等场景使用。
+Inkstone 后端提供若干 RESTful API 端点，全部定义在 `server.js` 中。所有接口返回 JSON 格式数据，错误时返回 `{ error: string }`。其中 `GET /api/sessions` 为双栏布局下的统一会话列表入口，其余项目/会话级端点保留供详情页、统计、导出等场景使用。
 
 ## 关联功能
 
@@ -146,9 +146,9 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
     "source": "codex"
   },
   {
-    "id": "reasonix:d--documents-dev-repo-cli-history-hub",
-    "name": "D:\\Documents\\Dev-Repo\\cli-history-hub",
-    "shortName": "D:\\Documents\\Dev-Repo\\cli-history-hub",
+    "id": "reasonix:d--documents-dev-repo-inkstone",
+    "name": "D:\\Documents\\Dev-Repo\\inkstone",
+    "shortName": "D:\\Documents\\Dev-Repo\\inkstone",
     "sessionCount": 3,
     "source": "reasonix"
   },

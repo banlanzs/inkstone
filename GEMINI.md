@@ -5,7 +5,7 @@
 ---
 
 ## 项目概述
-CLI History Hub — 本地 Web 应用，用于浏览和管理 Claude Code CLI 及 Codex 的对话历史。
+Inkstone — 本地 Web 应用，用于浏览和管理 Claude Code CLI 及 Codex 的对话历史。
 后端完全基于 Node.js + Express，前端纯原生 JS/CSS，无数据库，直接读取 `~/.claude/projects/` 和 `~/.codex/sessions/` 下的 JSONL 文件。
 
 ## 启动命令

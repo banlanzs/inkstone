@@ -2,7 +2,7 @@
 
 ## 概述
 
-CLI History Hub 不使用数据库，直接读写文件系统。数据由三层组成：JSONL 会话文件（Claude Code 和 Codex CLI 原生生成）、sidecar 元数据文件（本项目自建）、内存缓存。支持多数据源：Claude Code (`~/.claude/projects/`)、OpenAI Codex CLI (`~/.codex/sessions/`)、OpenCode CLI (SQLite)、Reasonix (`%APPDATA%\reasonix` 或 `~/.reasonix`)、Oh My PI (`~/.omp/agent/sessions/`)、以及 WSL 发行版中的 Claude Code 会话。
+Inkstone 不使用数据库，直接读写文件系统。数据由三层组成：JSONL 会话文件（Claude Code 和 Codex CLI 原生生成）、sidecar 元数据文件（本项目自建）、内存缓存。支持多数据源：Claude Code (`~/.claude/projects/`)、OpenAI Codex CLI (`~/.codex/sessions/`)、OpenCode CLI (SQLite)、Reasonix (`%APPDATA%\reasonix` 或 `~/.reasonix`)、Oh My PI (`~/.omp/agent/sessions/`)、以及 WSL 发行版中的 Claude Code 会话。
 
 ## 关联功能
 

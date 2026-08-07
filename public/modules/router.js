@@ -1,5 +1,5 @@
 /**
- * router.js - Hash-based URL routing for CLI History Hub
+ * router.js - Hash-based URL routing for Inkstone
  *
  * Route format:
  *   #/                                                    -> welcome view

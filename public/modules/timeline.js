@@ -1,5 +1,5 @@
 /**
- * timeline.js - Timeline Heatmap for CLI History Hub
+ * timeline.js - Timeline Heatmap for Inkstone
  *
  * GitHub-style contribution heatmap showing daily session activity.
  * Exposes window.Timeline with init() and show() methods.

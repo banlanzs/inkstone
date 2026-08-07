@@ -1,5 +1,5 @@
 /**
- * CLI History Hub - Main Application
+ * Inkstone - Main Application
  *
  * Dual-panel Master-Detail layout: left = unified session list,
  * right = chat detail / stats / timeline / prompts.

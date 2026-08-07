@@ -1,5 +1,5 @@
 /**
- * diff-view.js - Full-screen diff modal for CLI History Hub
+ * diff-view.js - Full-screen diff modal for Inkstone
  *
  * Opens a full-screen modal with a file sidebar and diff content area.
  * Supports prev/next file navigation, line-numbered diffs with red/green

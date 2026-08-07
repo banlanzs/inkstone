@@ -1,5 +1,5 @@
 /**
- * stats.js - Token usage statistics panel for CLI History Hub
+ * stats.js - Token usage statistics panel for Inkstone
  *
  * Provides summary cards, a daily token usage bar chart (canvas-based),
  * and breakdown tables by project and model (#5).

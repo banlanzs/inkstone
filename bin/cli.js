@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 
 /**
- * CLI History Hub - Command Line Interface
+ * Inkstone - Command Line Interface
  *
  * Usage:
- *   cli-history-hub start   Start the server (background)
- *   cli-history-hub stop    Stop the running server
- *   cli-history-hub status  Check if server is running
- *   cli-history-hub open    Start and open in browser
- *   cli-history-hub         Start in foreground (default)
+ *   inkstone start   Start the server (background)
+ *   inkstone stop    Stop the running server
+ *   inkstone status  Check if server is running
+ *   inkstone open    Start and open in browser
+ *   inkstone         Start in foreground (default)
  */
 
 'use strict';
@@ -18,7 +18,7 @@ var path = require('path');
 var os = require('os');
 var childProcess = require('child_process');
 
-var PID_FILE = path.join(os.tmpdir(), 'cli-history-hub.pid');
+var PID_FILE = path.join(os.tmpdir(), 'inkstone.pid');
 var DEFAULT_PORT = process.env.PORT || 3456;
 var SERVER_SCRIPT = path.join(__dirname, '..', 'server.js');
 
@@ -73,7 +73,7 @@ function startBackground(callback) {
   // Check if already running
   var pid = readPid();
   if (pid && isProcessRunning(pid)) {
-    console.log('CLI History Hub is already running (PID: ' + pid + ')');
+    console.log('Inkstone is already running (PID: ' + pid + ')');
     console.log('  http://localhost:' + DEFAULT_PORT);
     if (callback) callback();
     return;
@@ -88,10 +88,10 @@ function startBackground(callback) {
   child.unref();
   fs.writeFileSync(PID_FILE, String(child.pid));
 
-  console.log('CLI History Hub started (PID: ' + child.pid + ')');
+  console.log('Inkstone started (PID: ' + child.pid + ')');
   console.log('  http://localhost:' + DEFAULT_PORT);
   console.log('');
-  console.log('Run "cli-history-hub stop" to stop the server.');
+  console.log('Run "inkstone stop" to stop the server.');
 
   if (callback) {
     setTimeout(callback, 800);
@@ -101,19 +101,19 @@ function startBackground(callback) {
 function stop() {
   var pid = readPid();
   if (!pid) {
-    console.log('CLI History Hub is not running (no PID file).');
+    console.log('Inkstone is not running (no PID file).');
     return;
   }
 
   if (!isProcessRunning(pid)) {
-    console.log('CLI History Hub is not running (stale PID: ' + pid + ').');
+    console.log('Inkstone is not running (stale PID: ' + pid + ').');
     removePid();
     return;
   }
 
   try {
     process.kill(pid, 'SIGTERM');
-    console.log('CLI History Hub stopped (PID: ' + pid + ').');
+    console.log('Inkstone stopped (PID: ' + pid + ').');
     removePid();
   } catch (e) {
     console.error('Failed to stop process: ' + e.message);
@@ -123,10 +123,10 @@ function stop() {
 function status() {
   var pid = readPid();
   if (pid && isProcessRunning(pid)) {
-    console.log('CLI History Hub is running (PID: ' + pid + ')');
+    console.log('Inkstone is running (PID: ' + pid + ')');
     console.log('  http://localhost:' + DEFAULT_PORT);
   } else {
-    console.log('CLI History Hub is not running.');
+    console.log('Inkstone is not running.');
     if (pid) removePid();
   }
 }
@@ -166,17 +166,17 @@ function openBrowser(url) {
 function printVersion() {
   try {
     var pkg = require(path.join(__dirname, '..', 'package.json'));
-    console.log('cli-history-hub v' + pkg.version);
+    console.log('inkstone v' + pkg.version);
   } catch (e) {
-    console.log('cli-history-hub (unknown version)');
+    console.log('inkstone (unknown version)');
   }
 }
 
 function printHelp() {
   console.log('');
-  console.log('  CLI History Hub - Browse AI coding assistant conversation history');
+  console.log('  Inkstone - Browse AI coding assistant conversation history');
   console.log('');
-  console.log('  Usage: cli-history-hub [command] [options]');
+  console.log('  Usage: inkstone [command] [options]');
   console.log('');
   console.log('  Commands:');
   console.log('    start          Start the server in background');

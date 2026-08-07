@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * 构建 Windows 可执行文件（dist/cli-history-hub-win.exe）。
+ * 构建 Windows 可执行文件（dist/inkstone-win.exe）。
  *
  * 背景：pkg 打包使用内置的 Node 18 运行时，而 better-sqlite3 是原生模块，
  * 其 ABI 必须与运行时匹配。本机开发环境是 Node 22（node_modules 里的
@@ -23,7 +23,7 @@ const root = path.join(__dirname, '..');
 const nodePath = path.join(root, 'node_modules', 'better-sqlite3', 'build', 'Release', 'better_sqlite3.node');
 const vendorPath = path.join(root, 'vendor', 'better_sqlite3-node18-win-x64.node');
 const backupPath = nodePath + '.dev-bak';
-const outPath = path.join(root, 'dist', 'cli-history-hub-win.exe');
+const outPath = path.join(root, 'dist', 'inkstone-win.exe');
 
 function fail(msg) {
   console.error(msg);
