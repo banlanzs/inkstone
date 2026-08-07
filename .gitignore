@@ -37,3 +37,5 @@ reference/
 .codex/
 .playwright-mcp/
 .reasonix
+# Build-time native modules (generated via npm run vendor:native)
+vendor/
