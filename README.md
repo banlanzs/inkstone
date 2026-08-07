@@ -77,3 +77,5 @@ inkstone/
 ## License
 
 [CC BY-NC-SA 4.0](LICENSE) — 允许自由使用与修改，禁止商用，衍生作品须同协议开源。
+
+本项目衍生自原项目 **CLI History Hub**（[nameIsNoPublic/cli-history-hub](https://github.com/nameIsNoPublic/cli-history-hub)，作者 br_work）。在保留原协议与版权声明的前提下，本项目扩展了 OpenCode / Reasonix / Oh My PI 三个数据源，并重构了大量后端解析与前端交互逻辑；原作品版权归 br_work 所有。
