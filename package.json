@@ -1,10 +1,13 @@
 {
-  "name": "inkstone",
+  "name": "@banlan/inkstone",
   "version": "0.0.1",
   "description": "Browse and manage conversation history from Claude Code, Codex CLI, OpenCode, Reasonix, and Oh My PI (omp)",
   "main": "server.js",
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
-    "inkstone": "./bin/cli.js"
+    "inkstone": "bin/cli.js"
   },
   "files": [
     "bin/",
@@ -48,7 +51,7 @@
   "license": "CC-BY-NC-SA-4.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/banlanzs/inkstone.git"
+    "url": "git+https://github.com/banlanzs/inkstone.git"
   },
   "homepage": "https://github.com/banlanzs/inkstone",
   "dependencies": {
