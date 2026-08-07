@@ -2,7 +2,7 @@
 
 ## 项目简介
 
-CLI History Hub 是一个本地 Web 应用，用于浏览、搜索和管理 Claude Code CLI 和 OpenAI Codex CLI 产生的对话历史。它直接读取 `~/.claude/projects/` 和 `~/.codex/sessions/` 下的 JSONL 会话文件，提供项目分组、时间线浏览、全文搜索、会话管理和 Token 用量统计等功能。面向 AI 编程工具用户，帮助回顾和整理日常的 AI 编程对话。
+CLI History Hub 是一个本地 Web 应用，用于浏览、搜索和管理 Claude Code CLI、OpenAI Codex CLI、OpenCode CLI、Reasonix 和 Oh My PI (omp) 产生的对话历史。它直接读取 `~/.claude/projects/`、`~/.codex/sessions/`、`%APPDATA%\reasonix`（macOS/Linux `~/.reasonix`）、`~/.omp/agent/sessions/` 下的 JSONL 会话文件（OpenCode 为 SQLite），提供项目分组、时间线浏览、全文搜索、会话管理和 Token 用量统计等功能。面向 AI 编程工具用户，帮助回顾和整理日常的 AI 编程对话。
 
 ## 快速开始
 
@@ -46,6 +46,8 @@ node server.js
 
 - [Codex CLI 集成](codex-integration.md) - OpenAI Codex CLI 对话历史接入、数据格式转换、双源合并
 - [OpenCode CLI 集成](opencode-integration.md) - OpenCode CLI 对话历史接入、SQLite 数据库读取、三源合并
+- [Reasonix CLI 集成](reasonix-integration.md) - DeepSeek-Reasonix（Go 版）JSONL 会话接入、events 权威 transcript 解析
+- [Oh My PI 集成](omp-integration.md) - omp 会话 JSONL 接入、title slot + header + entry 流解析、usage 聚合
 
 ### 界面定制
 
@@ -100,6 +102,8 @@ claude-history-viewer/
     prompts.md                    # Prompt Library
     codex-integration.md          # Codex CLI 集成
     opencode-integration.md       # OpenCode CLI 集成
+    reasonix-integration.md       # Reasonix CLI 集成
+    omp-integration.md            # Oh My PI (omp) 集成
     theme.md                      # 深色/浅色主题
     data-storage.md               # 数据存储
     api-reference.md              # API 接口参考
@@ -161,6 +165,26 @@ README.md（本文件 - 根入口，链接所有文档）
   │     → api-reference.md（source 字段）
   │     ↔ browse-and-navigate.md（项目列表标识）
   │     ↔ stats.md（统计包含 Codex 数据）
+  │
+  ├── opencode-integration.md
+  │     → architecture.md（多数据源架构）
+  │     → data-storage.md（OpenCode SQLite 格式）
+  │     → api-reference.md（source 字段）
+  │     ↔ stats.md（统计包含 OpenCode 用量）
+  │
+  ├── reasonix-integration.md
+  │     → architecture.md（多数据源架构）
+  │     → data-storage.md（Reasonix JSONL 格式）
+  │     → api-reference.md（source 字段）
+  │     ↔ browse-and-navigate.md（项目列表标识）
+  │     ↔ stats.md（统计包含 Reasonix 会话数）
+  │
+  ├── omp-integration.md
+  │     → architecture.md（多数据源架构）
+  │     → data-storage.md（omp JSONL 格式）
+  │     → api-reference.md（source 字段）
+  │     ↔ browse-and-navigate.md（项目列表标识）
+  │     ↔ stats.md（统计包含 OMP 用量）
   │
   ├── theme.md
   │     → architecture.md（CSS 变量体系）

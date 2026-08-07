@@ -41,7 +41,7 @@
 
 ### 统一会话列表
 
-左侧面板通过两阶段加载拉取跨 Claude / Codex / OpenCode（含 WSL Claude）的全部会话，存入 `state.allSessions`，再经筛选后渲染。
+左侧面板通过两阶段加载拉取跨 Claude / Codex / OpenCode / Reasonix / omp（含 WSL Claude）的全部会话，存入 `state.allSessions`，再经筛选后渲染。
 
 **加载流程：**
 ```
@@ -56,7 +56,7 @@ App.loadAllSessions()
 **会话卡片包含：**
 - **收藏星标**：`.session-star`（收藏为空心/实心星）
 - **标题**：`.session-name`（后端 `title` 字段，即 smart displayName）
-- **CLI 来源标签**：`.session-source`，文案来自 `SOURCE_LABELS`（Claude Code / Codex / OpenCode / Gemini）
+- **CLI 来源标签**：`.session-source`，文案来自 `SOURCE_LABELS`（Claude Code / Codex / OpenCode / Gemini / Reasonix / OMP）
 - **项目路径**：`.session-project`，`projectDir` 的短路径（`shortProjectPath()`），hover 显示完整路径
 - **相对时间**：`.session-time`（`lastActiveAt` / `createdAt` 的相对时间）
 - **标签列表**：`.session-tags`（若有）
@@ -80,6 +80,8 @@ App.loadAllSessions()
 | Claude | 仅 `source === 'claude'` |
 | Codex | 仅 `source === 'codex'` |
 | OpenCode | 仅 `source === 'opencode'` |
+| Reasonix | 仅 `source === 'reasonix'` |
+| OMP | 仅 `source === 'omp'` |
 
 选择后调用 `applyFilters()` 重新渲染列表，并更新 `#sessionCount` 徽章。
 

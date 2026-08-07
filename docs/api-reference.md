@@ -21,7 +21,7 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
 
 | # | 方法 | 路径 | 说明 |
 |---|------|------|------|
-| 1 | GET | `/api/sessions` | **统一会话列表**（跨 Claude / Codex / OpenCode） |
+| 1 | GET | `/api/sessions` | **统一会话列表**（跨 Claude / Codex / OpenCode / Reasonix / OMP） |
 | 2 | GET | `/api/projects` | 获取所有项目列表 |
 | 3 | GET | `/api/projects/:pid/sessions-full` | 获取项目下的所有会话元数据 |
 | 4 | GET | `/api/projects/:pid/sessions/:sid` | 获取单个会话的完整消息 |
@@ -39,13 +39,13 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
 <a id="sessions"></a>
 ## 1. GET /api/sessions
 
-跨数据源统一会话列表，供双栏布局的左侧面板使用。聚合 Claude Code、OpenAI Codex CLI、OpenCode CLI（含 WSL 中的 Claude 会话）的全部会话。
+跨数据源统一会话列表，供双栏布局的左侧面板使用。聚合 Claude Code、OpenAI Codex CLI、OpenCode CLI、Reasonix、Oh My PI（omp）（含 WSL 中的 Claude 会话）的全部会话。
 
 ### 请求
 
 | 参数 | 位置 | 说明 |
 |------|------|------|
-| `source` | Query | 可选。按数据源过滤：`claude` / `codex` / `opencode` |
+| `source` | Query | 可选。按数据源过滤：`claude` / `codex` / `opencode` / `reasonix` / `omp` |
 | `lite` | Query | 可选。`1` / `true` 启用轻量扫描（不完整解析 JSONL）；缺省或其它值为完整模式 |
 
 ### 响应
@@ -76,7 +76,7 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
 | `title` | string | 显示名称（displayName，已含 smart title 逻辑） |
 | `projectId` | string | 项目 ID（路由用，URL 编码安全） |
 | `projectDir` | string\|null | 项目真实路径（从 JSONL 的 `cwd` 字段获取） |
-| `source` | string | 数据来源：`"claude"` / `"codex"` / `"opencode"` |
+| `source` | string | 数据来源：`"claude"` / `"codex"` / `"opencode"` / `"reasonix"` / `"omp"` |
 | `createdAt` | string\|null | 最早时间戳 |
 | `lastActiveAt` | string\|null | 最晚时间戳 |
 | `messageCount` | number | 消息数量（lite 占位时可能为 `0`） |
@@ -93,12 +93,13 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
 
 ### 实现细节
 
-- 分别扫描 Claude（含 WSL）、Codex、OpenCode 三个数据源
-- 由 `buildUnifiedSessions({ lite, sourceFilter })` 聚合；完整模式复用 `scanProjectSessions()` / `extractCodexSessionMeta()` / `extractOpenCodeSessionMeta()` 等
+- 分别扫描 Claude（含 WSL）、Codex、OpenCode、Reasonix、omp 五个数据源
+- 由 `buildUnifiedSessions({ lite, sourceFilter })` 聚合；完整模式复用 `scanProjectSessions()` / `extractCodexSessionMeta()` / `extractOpenCodeSessionMeta()` / `extractReasonixSessionMeta()` / `extractOmpSessionMeta()` 等
 - **lite 模式**（`?lite=1`）：
   - Claude：`scanProjectSessionsLite()` — 仅 `stat` + sidecar，**不**调用 `extractSessionMeta`（不整文件读 JSONL）
   - Codex：sidecar + 会话文件基础信息，**不**调用 `extractCodexSessionMeta`
   - OpenCode：sidecar + SQLite 会话行，**跳过** per-session `COUNT(*)`（`extractOpenCodeSessionMeta` 中的 count）
+  - Reasonix / omp：sidecar + 会话文件基础信息（head / BranchMeta），**不**完整解析 JSONL
   - 若 Claude `sessionCache` 已命中且 mtime/sidecar 有效：直接复用完整 meta（等同 full 质量，**不**标 `lite: true`）
   - lite 占位结果**不**写入不完整缓存；仅 full 路径更新 `sessionCache`
 - 已删除（`isDeleted`）和空（`messageCount === 0`，full 模式）的会话被过滤；lite 阶段可能短暂包含 messageCount 为 0 的占位项
@@ -143,17 +144,31 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
     "shortName": "username/myproject",
     "sessionCount": 10,
     "source": "codex"
+  },
+  {
+    "id": "reasonix:d--documents-dev-repo-cli-history-hub",
+    "name": "D:\\Documents\\Dev-Repo\\cli-history-hub",
+    "shortName": "D:\\Documents\\Dev-Repo\\cli-history-hub",
+    "sessionCount": 3,
+    "source": "reasonix"
+  },
+  {
+    "id": "omp:--D--Documents-Dev-Repo-axonhub--",
+    "name": "D:\\Documents\\Dev-Repo\\axonhub",
+    "shortName": "D:\\Documents\\Dev-Repo\\axonhub",
+    "sessionCount": 3,
+    "source": "omp"
   }
 ]
 ```
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `id` | string | 项目 ID。Claude 项目为目录名，Codex 项目为 `codex:` + 路径转换 |
-| `name` | string | 项目的真实路径（从 JSONL 的 `cwd` 字段获取），找不到时从目录名反推 |
+| `id` | string | 项目 ID。Claude 项目为目录名；Codex 为 `codex:` + 路径转换；Reasonix 为 `reasonix:<slug>` / `reasonix:global`；omp 为 `omp:<cwd编码目录名>` |
+| `name` | string | 项目的真实路径（从 JSONL 的 `cwd` / header / BranchMeta 获取），找不到时从目录名反推 |
 | `shortName` | string | 路径最后两段，如 `username/myproject` |
 | `sessionCount` | number | 会话数量（只计有消息的会话） |
-| `source` | string | 数据来源：`"claude"` 或 `"codex"` |
+| `source` | string | 数据来源：`"claude"` / `"codex"` / `"opencode"` / `"reasonix"` / `"omp"` |
 
 ### 排序
 
@@ -163,10 +178,13 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
 
 - 扫描 `~/.claude/projects/` 下所有子目录（Claude 数据源）
 - 扫描 `~/.codex/sessions/` 下所有 JSONL 文件（Codex 数据源），按 `cwd` 分组
+- 扫描 `~/.local/share/opencode/opencode.db`（OpenCode 数据源），按 `directory` 分组
+- 扫描 `<Reasonix home>/sessions/` 与 `projects/<slug>/sessions/`（Reasonix 数据源），按 `workspace_root` / slug 分组
+- 扫描 `~/.omp/agent/sessions/<项目目录>/*.jsonl`（omp 数据源），按 header `cwd` / 目录名分组
 - 过滤掉以 `.` 开头的隐藏目录
 - 跳过没有任何消息的空项目
 - 通过 `getProjectPath()` 从 JSONL 文件中提取 `cwd` 字段作为真实路径
-- 同一目录的 Claude 和 Codex 项目作为独立条目显示，用 `source` 字段区分
+- 同一目录的不同数据源项目作为独立条目显示，用 `source` 字段区分
 
 ### 涉及代码
 
@@ -824,18 +842,20 @@ CLI History Hub 后端提供若干 RESTful API 端点，全部定义在 `server.
 
 ### 实现细节
 
-- 根据 `isCodexProject()` / `isOpenCodeProject()` 判断数据源
+- 根据 `isCodexProject()` / `isOpenCodeProject()` / `isReasonixProject()` / `isOmpProject()` 判断数据源
 - **Codex 会话**：通过 `readCodexSessionHead()` 读取 JSONL 首行拿到真实 `id`，再拼 `codex resume {realSessionId}`
 - **OpenCode 会话**：返回 `opencode -s {sessionId}`
+- **Reasonix 会话**：返回 `reasonix --resume {sessionId}`（按 ID 前缀匹配）
+- **omp 会话**：返回 `omp --resume {sessionId}`（按 ID 前缀/路径匹配）
 - **Claude 会话**：返回 `claude --resume {sessionId}`
-- 若 Codex 项目不存在，返回 404
+- 若项目不存在，返回 404
 
 ### 涉及代码
 
 | 文件 | 函数 |
 |------|------|
 | server.js | `GET /api/resume-command` 路由 |
-| server.js | `isCodexProject()`, `isOpenCodeProject()` |
+| server.js | `isCodexProject()`, `isOpenCodeProject()`, `isReasonixProject()`, `isOmpProject()` |
 | server.js | `getCodexProjects()`, `readCodexSessionHead()` |
 
 ---

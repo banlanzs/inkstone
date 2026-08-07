@@ -544,6 +544,18 @@ body {
 }
 .session-card .session-source.gemini::before { background: #f0883e; }
 
+.session-card .session-source.reasonix {
+  color: #4cc2ff;
+  background: rgba(76, 194, 255, 0.12);
+}
+.session-card .session-source.reasonix::before { background: #4cc2ff; }
+
+.session-card .session-source.omp {
+  color: #ff9ece;
+  background: rgba(255, 158, 206, 0.12);
+}
+.session-card .session-source.omp::before { background: #ff9ece; }
+
 .session-card .session-id {
   margin-left: auto;
   font-family: 'SF Mono', 'Menlo', 'Monaco', 'Consolas', monospace;
@@ -3106,6 +3118,8 @@ mark.flash-highlight {
 .group-icon.codex { color: #7ee787; }
 .group-icon.opencode { color: #58a6ff; }
 .group-icon.gemini { color: #f0883e; }
+.group-icon.reasonix { color: #4cc2ff; }
+.group-icon.omp { color: #ff9ece; }
 
 .group-label {
   flex: 1;

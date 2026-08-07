@@ -2,7 +2,7 @@
 
 ## 概述
 
-CLI History Hub 不使用数据库，直接读写文件系统。数据由三层组成：JSONL 会话文件（Claude Code 和 Codex CLI 原生生成）、sidecar 元数据文件（本项目自建）、内存缓存。支持多数据源：Claude Code (`~/.claude/projects/`)、OpenAI Codex CLI (`~/.codex/sessions/`)、OpenCode CLI (SQLite)、以及 WSL 发行版中的 Claude Code 会话。
+CLI History Hub 不使用数据库，直接读写文件系统。数据由三层组成：JSONL 会话文件（Claude Code 和 Codex CLI 原生生成）、sidecar 元数据文件（本项目自建）、内存缓存。支持多数据源：Claude Code (`~/.claude/projects/`)、OpenAI Codex CLI (`~/.codex/sessions/`)、OpenCode CLI (SQLite)、Reasonix (`%APPDATA%\reasonix` 或 `~/.reasonix`)、Oh My PI (`~/.omp/agent/sessions/`)、以及 WSL 发行版中的 Claude Code 会话。
 
 ## 关联功能
 
@@ -13,6 +13,8 @@ CLI History Hub 不使用数据库，直接读写文件系统。数据由三层�
 - [会话管理](session-management.md) - 重命名/标签/收藏写入 sidecar
 - [统计面板](stats.md) - Token 数据来自 JSONL 的 usage 字段
 - [Codex CLI 集成](codex-integration.md) - Codex 数据源的 JSONL 格式和解析
+- [Reasonix CLI 集成](reasonix-integration.md) - Reasonix 数据源的 JSONL/events 格式和解析
+- [Oh My PI 集成](omp-integration.md) - omp 数据源的 JSONL 格式和解析
 - [技术架构](architecture.md) - 数据层在整体架构中的位置
 
 ## 功能细节
@@ -37,6 +39,23 @@ CLI History Hub 不使用数据库，直接读写文件系统。数据由三层�
       <sessionId>.json               # Codex 会话元数据（重命名/标签/收藏）
     <year>/<month>/<day>/
       rollout-<timestamp>-<uuid>.jsonl
+
+%APPDATA%\reasonix（Windows）/ ~/.reasonix（macOS/Linux）    # Reasonix home
+  sessions/                          # 全局平铺会话
+    <YYYYMMDD-HHMMSS.mmm>[-<model>].jsonl   # 会话文件（主 .jsonl 可能为 0 字节 checkpoint）
+    <stem>.events.jsonl              # 权威 transcript（replace/append 批次格式）
+    <stem>.jsonl.meta                # BranchMeta（workspace_root / topic_title / preview 等）
+  projects/<slug>/sessions/          # 项目级会话（slug = 路径分隔符替换为 -）
+  session-meta/                      # Reasonix 会话的 sidecar 目录（本项目创建）
+    <sessionId>.json                 # Reasonix 会话元数据（重命名/标签/收藏）
+  archive/                           # compaction 存档（本工具不纳入）
+
+~/.omp/
+  agent/sessions/
+    --D--Documents-Dev-Repo-axonhub--/        # 项目目录（cwd 编码）
+      <ISO时间戳(冒号/点→-)>_<uuidv7>.jsonl   # 会话文件（title slot + session header + entry 流）
+    session-meta/                    # omp 会话的 sidecar 目录（本项目创建）
+      <sessionId>.json               # omp 会话元数据（重命名/标签/收藏）
 ```
 
 ### WSL 数据源

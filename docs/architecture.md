@@ -2,7 +2,7 @@
 
 ## 概述
 
-CLI History Hub 是一个本地 Web 应用，用于浏览和管理 Claude Code CLI 和 OpenAI Codex CLI 产生的对话历史。采用 Node.js + Express 后端 + 原生 JS 前端的轻量架构，无数据库依赖，支持双数据源。
+CLI History Hub 是一个本地 Web 应用，用于浏览和管理 Claude Code CLI、OpenAI Codex CLI、OpenCode CLI、Reasonix 和 Oh My PI (omp) 产生的对话历史。采用 Node.js + Express 后端 + 原生 JS 前端的轻量架构，无数据库依赖（OpenCode 除外），支持五数据源。
 
 ## 关联功能
 
@@ -24,7 +24,7 @@ CLI History Hub 是一个本地 Web 应用，用于浏览和管理 Claude Code C
 | 前端 | 原生 JavaScript（ES5 兼容） | 无框架，IIFE 模块模式 |
 | 前端渲染 | marked.js（CDN） | Markdown 转 HTML |
 | 图表 | Canvas 2D API | 自绘柱状图，无图表库 |
-| 数据存储 | 文件系统 | JSONL + JSON sidecar，无数据库，双数据源（Claude + Codex） |
+| 数据存储 | 文件系统 | JSONL + JSON sidecar，无数据库（OpenCode 用 SQLite），五数据源（Claude / Codex / OpenCode / Reasonix / omp） |
 | 样式 | 原生 CSS | 单文件 style.css，暗色/浅色主题切换 |
 
 ## 项目文件结构
@@ -101,6 +101,27 @@ server.js
   │   ├── getCodexProjects()       # 带缓存的 Codex 项目列表
   │   ├── extractCodexSessionMeta()# 提取 Codex 会话元数据
   │   └── parseCodexMessages()     # 解析 Codex 消息为内部格式
+  │   │
+  │   ├── # OpenCode 数据源（SQLite）
+  │   ├── getOpenCodeDb()          # 只读 SQLite 连接
+  │   ├── listOpenCodeProjects()   # 按 directory 分组列出 OpenCode 项目
+  │   ├── extractOpenCodeSessionMeta() # 提取 OpenCode 会话元数据
+  │   └── getOpenCodeSessionMessages() # 读取会话消息（含 parts）
+  │   │
+  │   ├── # Reasonix 数据源
+  │   ├── findReasonixJsonlFiles() # 查找会话文件（events 优先，排除 subagents）
+  │   ├── readReasonixBranchMeta() # 读取 .jsonl.meta（workspace_root/topic_title 等）
+  │   ├── listReasonixProjects()   # 按项目/全局分组
+  │   ├── extractReasonixSessionMeta() # 提取会话元数据
+  │   └── parseReasonixMessages()  # 消息标准化（兼容 events 批次格式）
+  │   │
+  │   ├── # omp (Oh My PI) 数据源
+  │   ├── findOmpJsonlFiles()      # 两层目录扫描
+  │   ├── readOmpSessionHead()     # 读取 title slot + session header
+  │   ├── listOmpProjects()        # 按 cwd 编码目录分组
+  │   ├── readOmpSessionData()     # 完整数据（entries + usage 聚合）
+  │   ├── extractOmpSessionMeta()  # 提取会话元数据
+  │   └── parseOmpSession()        # 消息标准化
   │
   ├── API 路由
   │   ├── GET  /api/sessions                    # 统一会话列表（双栏左侧）

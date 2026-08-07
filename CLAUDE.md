@@ -110,6 +110,8 @@ docs/                     # 项目文档（详见 docs/README.md）
 | 深色/浅色主题 | `docs/theme.md` |
 | 技术栈 / 模块结构 / 新增模块 | `docs/architecture.md` |
 | Codex 数据源 / 双源集成 | `docs/codex-integration.md` + `docs/data-storage.md` |
+| Reasonix 数据源 | `docs/reasonix-integration.md` + `docs/data-storage.md` |
+| omp (Oh My PI) 数据源 | `docs/omp-integration.md` + `docs/data-storage.md` |
 | 新增功能 | 新建文档 + 更新 `docs/README.md` 和根 `README.md` |
 
 ## 可用工具

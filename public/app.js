@@ -31,6 +31,8 @@
     codex: 'Codex',
     opencode: 'OpenCode',
     gemini: 'Gemini',
+    reasonix: 'Reasonix',
+    omp: 'OMP',
   };
 
   // =========================================================================

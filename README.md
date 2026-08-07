@@ -2,7 +2,7 @@
 
 一个本地 Web 应用，用于浏览、搜索和管理 AI 编程助手的对话历史。
 
-当前支持 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 和 [OpenAI Codex CLI](https://github.com/openai/codex)，直接读取本地 JSONL 会话文件，提供可视化界面，无需数据库，零配置启动。
+当前支持 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[OpenAI Codex CLI](https://github.com/openai/codex)、[OpenCode CLI](https://opencode.ai)、[Reasonix](https://github.com/esengine/DeepSeek-Reasonix) 和 [Oh My PI](https://github.com/can1357/oh-my-pi)，直接读取本地 JSONL 会话文件（OpenCode 为 SQLite），提供可视化界面，无需数据库，零配置启动。
 
 [![npm version](https://img.shields.io/npm/v/cli-history-hub?color=cb3837&logo=npm)](https://www.npmjs.com/package/cli-history-hub)
 [![downloads](https://img.shields.io/npm/dm/cli-history-hub?color=cb3837&logo=npm)](https://www.npmjs.com/package/cli-history-hub)
@@ -18,9 +18,11 @@
 | Claude Code | `~/.claude/projects/` | ✅ 已支持 |
 | OpenAI Codex CLI | `~/.codex/sessions/` | ✅ 已支持 |
 | OpenCode CLI | `~/.local/share/opencode/opencode.db` | ✅ 已支持 |
+| Reasonix (Go v1.8.1+) | `%APPDATA%\reasonix` / `~/.reasonix` | ✅ 已支持 |
+| Oh My PI (omp) | `~/.omp/agent/sessions/` | ✅ 已支持 |
 | Cursor / Aider / 其他 | — | 🔮 可扩展 |
 
-- 侧边栏按数据源分组（🟣 Claude Code / 🟢 Codex CLI / 🔵 OpenCode），支持折叠收起
+- 侧边栏按数据源分组（🟣 Claude Code / 🟢 Codex CLI / 🔵 OpenCode / 🩵 Reasonix / 🩷 OMP），支持折叠收起
 - 各数据源独立渲染，保留原始格式，不做数据转换
 - 缺失的数据源静默跳过，不影响其他功能
 
@@ -218,11 +220,25 @@ cli-history-hub/
 ~/.codex/session_index.jsonl
 ```
 
+**Reasonix (Go v1.8.1+) 数据：**
+```
+%APPDATA%\reasonix/sessions/*.jsonl                  # Windows；macOS/Linux 为 ~/.reasonix
+%APPDATA%\reasonix/projects/{slug}/sessions/*.jsonl
+%APPDATA%\reasonix/sessions/*.events.jsonl           # 权威 transcript（主 .jsonl 可能是 0 字节 checkpoint）
+```
+
+**Oh My PI (omp) 数据：**
+```
+~/.omp/agent/sessions/{project-dir}/*.jsonl          # <ISO时间戳>_<uuidv7>.jsonl
+```
+
 用户在 Hub 中添加的元数据（重命名、标签、收藏）存储在独立的 sidecar 文件中：
 ```
 ~/.claude/projects/{project-dir}/session-meta/{session-id}.json
 ~/.codex/sessions/session-meta/{session-id}.json
 ~/.local/share/opencode/storage/session-meta/{session-id}.json
+%APPDATA%\reasonix/session-meta/{session-id}.json    # macOS/Linux: ~/.reasonix/session-meta/
+~/.omp/agent/sessions/session-meta/{session-id}.json
 ```
 
 > 如果某个数据源目录不存在，对应功能静默跳过。未来接入新的 CLI 工具只需新增数据源适配层，无需修改现有代码。
@@ -235,9 +251,9 @@ cli-history-hub/
 |------|------|------|
 | GET | `/api/projects` | 项目列表（含数据源标识） |
 | GET | `/api/projects/:pid/sessions-full` | 会话元数据列表 |
-| GET | `/api/projects/:pid/sessions/:sid` | 会话消息（Claude 格式 / Codex 透传 / OpenCode 透传） |
+| GET | `/api/projects/:pid/sessions/:sid` | 会话消息（Claude 格式 / Codex 透传 / OpenCode 透传 / Reasonix 标准化 / omp 标准化） |
 | PUT | `/api/projects/:pid/sessions/:sid/meta` | 更新会话元数据 |
-| GET | `/api/search` | 全文搜索（跨三数据源） |
+| GET | `/api/search` | 全文搜索（跨五数据源） |
 | GET | `/api/stats` | Token 用量统计 |
 | GET | `/api/tags` | 标签列表 |
 | GET | `/api/timeline` | 时间线热力图数据 |
@@ -261,6 +277,8 @@ cli-history-hub/
 - [深色/浅色主题](docs/theme.md) — CSS 变量方案、持久化
 - [Codex CLI 集成](docs/codex-integration.md) — Codex 数据源接入、透传适配
 - [OpenCode CLI 集成](docs/opencode-integration.md) — OpenCode 数据源接入、SQLite 数据库
+- [Reasonix CLI 集成](docs/reasonix-integration.md) — Reasonix 数据源接入、events transcript 解析
+- [Oh My PI 集成](docs/omp-integration.md) — omp 数据源接入、JSONL entry 流解析
 - [数据存储](docs/data-storage.md) — JSONL 解析、sidecar、缓存
 - [API 参考](docs/api-reference.md) — 10 个接口完整文档
 

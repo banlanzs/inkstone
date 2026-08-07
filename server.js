@@ -17,6 +17,18 @@ const GEMINI_TMP_DIR = path.join(GEMINI_DIR, 'tmp');
 const GEMINI_PROJECTS_PATH = path.join(GEMINI_DIR, 'projects.json');
 const OPENCODE_DB_PATH = path.join(os.homedir(), '.local', 'share', 'opencode', 'opencode.db');
 const OPENCODE_SESSION_META_DIR = path.join(os.homedir(), '.local', 'share', 'opencode', 'storage', 'session-meta');
+// Reasonix (DeepSeek-Reasonix Go v1.8.1+): Windows 使用 %APPDATA%\reasonix，macOS/Linux 使用 ~/.reasonix
+const REASONIX_DIR = process.platform === 'win32'
+  ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'reasonix')
+  : path.join(os.homedir(), '.reasonix');
+const REASONIX_SESSIONS_DIR = path.join(REASONIX_DIR, 'sessions');
+const REASONIX_PROJECTS_DIR = path.join(REASONIX_DIR, 'projects');
+const REASONIX_LEGACY_DIR = path.join(os.homedir(), '.reasonix'); // legacy 0.x（TS 版）目录
+const REASONIX_SESSION_META_DIR = path.join(REASONIX_DIR, 'session-meta');
+// Oh My PI (omp): 会话存储在 ~/.omp/agent/sessions/<cwd编码目录>/<时间戳>_<uuidv7>.jsonl
+const OMP_DIR = path.join(os.homedir(), '.omp');
+const OMP_SESSIONS_DIR = path.join(OMP_DIR, 'agent', 'sessions');
+const OMP_SESSION_META_DIR = path.join(OMP_SESSIONS_DIR, 'session-meta');
 
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
@@ -1361,6 +1373,889 @@ function normalizePath(p) {
 }
 
 // ---------------------------------------------------------------------------
+// Reasonix (DeepSeek-Reasonix Go v1.8.1+) 数据源
+// 目录布局（Windows: %APPDATA%\reasonix, macOS/Linux: ~/.reasonix）：
+//   sessions/                     — 全局平铺会话 <YYYYMMDD-HHMMSS.mmm>[-<model>].jsonl
+//   projects/<slug>/sessions/     — 项目级会话（slug = 路径分隔符替换为 -）
+//   archive/                      — compaction 存档（不纳入，避免重复计数）
+// 消息行格式：{"role":"user|assistant|tool","content":"...","createdAt":<ms>,
+//              "reasoning_content":"...","tool_calls":[{id,name,arguments}],...}
+// ---------------------------------------------------------------------------
+
+function isReasonixProject(pid) {
+  return pid.startsWith('reasonix:');
+}
+
+/**
+ * 递归查找 Reasonix 会话 .jsonl 文件。
+ * - 排除旁车目录：subagents/（子代理会话）、*.ckpt/、*.jobs/ 及点开头目录
+ * - 排除旁车文件：*.conflicts.jsonl（分支冲突日志，非消息）
+ * - 当 <stem>.events.jsonl 存在时它才是权威 transcript（主 .jsonl 只是兼容 checkpoint），
+ *   此时返回 events 文件；否则返回主 .jsonl
+ */
+function findReasonixJsonlFiles(dir) {
+  const results = [];
+  const stemToFile = new Map(); // stem -> 会话文件（events 优先）
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith('.') || entry.name === 'subagents') continue;
+        if (/\.(ckpt|jobs)$/.test(entry.name)) continue;
+        results.push(...findReasonixJsonlFiles(fullPath));
+      } else if (entry.name.endsWith('.jsonl')
+        && !entry.name.endsWith('.events.jsonl')
+        && !entry.name.endsWith('.conflicts.jsonl')) {
+        const stem = entry.name.slice(0, -'.jsonl'.length);
+        stemToFile.set(stem, fullPath);
+      }
+    }
+    // events 文件：存在即权威 transcript，覆盖主文件
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (entry.name.endsWith('.events.jsonl')) {
+        const stem = entry.name.slice(0, -'.events.jsonl'.length);
+        stemToFile.set(stem, path.join(dir, entry.name));
+      }
+    }
+    // 只有 .events.jsonl 没有主文件的 stem 也已覆盖；收集最终结果
+    for (const fp of stemToFile.values()) {
+      results.push(fp);
+    }
+  } catch { /* directory doesn't exist */ }
+  return results;
+}
+
+/**
+ * 读取 Reasonix 的 desktop-projects.json（桌面端维护的项目索引：topic_id -> root）。
+ * 用于 workspace_root 缺失时解析项目路径。带模块级缓存。
+ */
+let reasonixDesktopProjectMap = null;
+function readReasonixDesktopProjects() {
+  if (reasonixDesktopProjectMap) return reasonixDesktopProjectMap;
+  const map = new Map(); // topic_id -> root
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(REASONIX_DIR, 'desktop-projects.json'), 'utf-8'));
+    for (const proj of (data.projects || [])) {
+      for (const topic of (proj.topics || [])) {
+        if (proj.root) map.set(topic, proj.root);
+      }
+    }
+  } catch { /* ignore */ }
+  reasonixDesktopProjectMap = map;
+  return map;
+}
+
+/**
+ * 从会话文件内容探测项目根路径（workspace_root / desktop-projects 均缺失时的兜底）。
+ * 逐行 JSON.parse 后递归收集字符串中的 Windows 绝对路径（避免 JSON 转义干扰），
+ * 取公共前缀；若落在常见源码目录（src/lib/cmd/...）则向上取一级作为项目根。
+ */
+const REASONIX_SRC_DIRS = new Set(['src', 'lib', 'libs', 'cmd', 'internal', 'bin', 'build', 'test', 'tests', 'scripts', 'app', 'pkg', 'dist', 'public']);
+function detectReasonixProjectPath(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (stat.size === 0) return null;
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(Math.min(262144, stat.size));
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const content = buf.toString('utf-8', 0, bytesRead);
+
+    const paths = [];
+    const re = /[A-Za-z]:\\[^\\\s"']+(?:\\[^\\\s"']+){1,}/g;
+    for (const line of content.split(/\r?\n/)) {
+      if (paths.length >= 30) break;
+      if (!line.trim()) continue;
+      let obj;
+      try { obj = JSON.parse(line); } catch { continue; }
+      // 递归收集对象/数组中的字符串
+      const stack = [obj];
+      while (stack.length > 0 && paths.length < 30) {
+        const cur = stack.pop();
+        if (cur === null || cur === undefined) continue;
+        if (typeof cur === 'string') {
+          let m;
+          while ((m = re.exec(cur)) !== null && paths.length < 30) {
+            let p = m[0].replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+            p = p.replace(/(:\d+){1,3}$/, '').replace(/[),;:']$/, '');
+            if (p && p.length > 8) paths.push(p);
+          }
+        } else if (Array.isArray(cur)) {
+          for (const item of cur) stack.push(item);
+        } else if (typeof cur === 'object') {
+          for (const v of Object.values(cur)) stack.push(v);
+        }
+      }
+    }
+    if (paths.length === 0) return null;
+
+    const segments = paths.map(p => p.split('/').filter(Boolean));
+    let common = segments[0];
+    for (const segs of segments) {
+      let i = 0;
+      while (i < common.length && i < segs.length && common[i].toLowerCase() === segs[i].toLowerCase()) i++;
+      common = common.slice(0, i);
+    }
+    if (common.length < 2) return null;
+
+    if (REASONIX_SRC_DIRS.has(common[common.length - 1].toLowerCase())) {
+      common = common.slice(0, -1);
+    }
+    const sep = process.platform === 'win32' ? '\\' : '/';
+    return common.join(sep) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reasonix 会话 ID：文件名 stem（如 20260807-110405.123456789-deepseek-v4-flash）。
+ */
+function reasonixSessionIdFromPath(filePath) {
+  return path.basename(filePath, '.jsonl').replace(/\.events$/, '');
+}
+
+/**
+ * 读取 Reasonix 会话旁车 .meta 文件（Go 版 BranchMeta，JSON PascalCase 字段）。
+ * 包含 WorkspaceRoot / CustomTitle / TopicTitle / CreatedAt / UpdatedAt / Turns / Preview / Scope 等。
+ * .meta 始终位于 <stem>.jsonl.meta（即使权威 transcript 是 <stem>.events.jsonl）。
+ */
+function readReasonixBranchMeta(filePath) {
+  const candidates = [filePath + '.meta'];
+  if (filePath.endsWith('.events.jsonl')) {
+    candidates.push(filePath.slice(0, -'.events.jsonl'.length) + '.jsonl.meta');
+  }
+  for (const metaPath of candidates) {
+    try {
+      if (fs.existsSync(metaPath)) {
+        return JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+      }
+    } catch { /* try next candidate */ }
+  }
+  return null;
+}
+
+/**
+ * 将 Reasonix 目录 slug（路径分隔符替换为 -）近似解码为可读路径。
+ * 如 "D--Documents-x" -> "D:\Documents\x"；优先使用 .meta 的 WorkspaceRoot 准确值。
+ */
+function decodeReasonixSlug(slug) {
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  const m = slug.match(/^([A-Za-z])--(.*)$/);
+  if (m) return m[1] + ':' + sep + m[2].replace(/-/g, sep);
+  return slug.replace(/-/g, sep);
+}
+
+/**
+ * 从 Reasonix JSONL 行中收集消息对象。
+ * 兼容两种格式：
+ *   1) 每行一个消息：{"role":"user","content":"...",...}（主 .jsonl / archive）
+ *   2) events 批次：{"schema_version":1,"type":"append|replace","revision":N,"messages":[{...},...]}
+ * events 中 `replace` 表示全量快照（compact/重写后），`append` 表示追加；
+ * 按 revision 排序处理，遇到 replace 时重置已收集消息，避免重复/陈旧消息。
+ */
+function collectReasonixMessageObjs(lines) {
+  const batches = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+    if (!obj) continue;
+    if (Array.isArray(obj.messages)) {
+      batches.push({ revision: obj.revision || 0, type: obj.type || null, messages: obj.messages });
+    } else if (typeof obj.role === 'string') {
+      batches.push({ revision: 0, type: null, messages: [obj] });
+    }
+  }
+  // 稳定排序：单消息行（revision 0）保持原顺序；events 批次按 revision 递增
+  batches.sort((a, b) => a.revision - b.revision);
+  const objs = [];
+  for (const b of batches) {
+    if (b.type === 'replace') objs.length = 0;
+    for (const m of b.messages) {
+      if (m && typeof m.role === 'string') objs.push(m);
+    }
+  }
+  return objs;
+}
+
+/**
+ * Reasonix 注入型系统文本（capability-route / reasoning-language / response-language），
+ * 出现在 user turn 中，不作为 firstPrompt / 会话标题。
+ */
+const REASONIX_INJECT_PREFIXES = ['<capability-route', '<reasoning-language', '<response-language'];
+function isReasonixInjectedUserText(text) {
+  const t = String(text || '').trim();
+  return REASONIX_INJECT_PREFIXES.some(p => t.startsWith(p));
+}
+
+/**
+ * 统一读取 Reasonix BranchMeta 字段（实际落地为 snake_case，兼容 PascalCase）。
+ */
+function reasonixBranchMetaField(branchMeta, snakeKey, pascalKey) {
+  if (!branchMeta) return null;
+  const v = branchMeta[snakeKey];
+  if (v !== undefined && v !== null && v !== '') return v;
+  return branchMeta[pascalKey] || null;
+}
+
+/**
+ * Reasonix 消息行 -> 内部消息格式（与 parseSessionMessages 输出一致，前端默认渲染器可直接渲染）。
+ */
+function reasonixMessageToInternal(obj, fallbackTs) {
+  const ts = obj.createdAt ? new Date(obj.createdAt).toISOString() : (fallbackTs ? new Date(fallbackTs).toISOString() : null);
+  if (obj.role === 'user') {
+    const text = stripXmlTags(String(obj.content || obj.raw_content || ''));
+    if (!text) return null;
+    return { type: 'user', timestamp: ts, text };
+  }
+  if (obj.role === 'assistant') {
+    const blocks = [];
+    if (obj.reasoning_content) blocks.push({ type: 'thinking', thinking: obj.reasoning_content });
+    if (obj.content) blocks.push({ type: 'text', text: obj.content });
+    for (const tc of (Array.isArray(obj.tool_calls) ? obj.tool_calls : [])) {
+      let input = tc.arguments;
+      if (typeof input === 'string') {
+        try { input = JSON.parse(input); } catch { /* keep raw string */ }
+      }
+      blocks.push({ type: 'tool_use', name: tc.name || 'tool', input: input === undefined ? null : input });
+    }
+    if (blocks.length === 0) return null;
+    return { type: 'assistant', timestamp: ts, model: null, usage: null, blocks };
+  }
+  if (obj.role === 'tool') {
+    return { type: 'tool', timestamp: ts, name: obj.name || 'tool', toolCallId: obj.tool_call_id || null, text: String(obj.content || '') };
+  }
+  return null;
+}
+
+/**
+ * 合并连续 assistant 消息为一个 turn（blocks 拼接，取较新的时间戳）。
+ */
+function mergeAssistantTurns(rawMessages) {
+  const merged = [];
+  for (const msg of rawMessages) {
+    if (msg.type === 'assistant' && merged.length > 0 && merged[merged.length - 1].type === 'assistant') {
+      const prev = merged[merged.length - 1];
+      prev.blocks = (prev.blocks || []).concat(msg.blocks || []);
+      if (msg.timestamp && (!prev.timestamp || msg.timestamp > prev.timestamp)) prev.timestamp = msg.timestamp;
+    } else {
+      merged.push(msg);
+    }
+  }
+  return merged;
+}
+
+/**
+ * 解析 Reasonix 会话文件为内部消息格式。
+ * 模型名来自 .meta（会话级），填充到每条 assistant 消息（消息本身无 model 字段）。
+ */
+function parseReasonixMessages(filePath) {
+  const content = fs.readFileSync(filePath, 'utf-8');
+  const rawMessages = [];
+  let fallbackTs = null;
+  try { fallbackTs = fs.statSync(filePath).mtimeMs; } catch { /* ignore */ }
+  const branchMeta = readReasonixBranchMeta(filePath);
+  const sessionModel = reasonixBranchMetaField(branchMeta, 'model', 'Model') || null;
+  for (const obj of collectReasonixMessageObjs(content.split(/\r?\n/))) {
+    const msg = reasonixMessageToInternal(obj, fallbackTs);
+    if (msg) {
+      if (msg.type === 'assistant' && !msg.model) msg.model = sessionModel;
+      rawMessages.push(msg);
+    }
+  }
+  return { messages: mergeAssistantTurns(rawMessages), customNameFromJsonl: null };
+}
+
+/**
+ * 提取 Reasonix 会话元数据（带 mtime + sidecar mtime 缓存）。
+ */
+function extractReasonixSessionMeta(filePath, sessionId) {
+  const cacheKey = 'reasonix:' + filePath;
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return null; }
+
+  let sidecarMtime = 0;
+  try { sidecarMtime = fs.statSync(path.join(REASONIX_SESSION_META_DIR, sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
+
+  // BranchMeta（.jsonl.meta）也参与失效：标题/模型来自该文件
+  let branchMetaMtime = 0;
+  const branchMetaPath = filePath.endsWith('.events.jsonl')
+    ? filePath.slice(0, -'.events.jsonl'.length) + '.jsonl.meta'
+    : filePath + '.meta';
+  try { branchMetaMtime = fs.statSync(branchMetaPath).mtimeMs; } catch { /* no meta */ }
+
+  const cached = sessionCache.get(cacheKey);
+  if (cached && cached.mtime === stat.mtimeMs && cached.sidecarMtime === sidecarMtime
+      && cached.branchMetaMtime === branchMetaMtime) {
+    return cached.data;
+  }
+
+  try {
+    const branchMeta = readReasonixBranchMeta(filePath);
+    // 从文件名提取时间戳: 20260807-110405.123456789-deepseek-v4-flash
+    const base = reasonixSessionIdFromPath(filePath);
+    const tsMatch = base.match(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\.(\d+)/);
+    let created = null;
+    if (tsMatch) {
+      const ms = parseInt(tsMatch[7].padEnd(3, '0').slice(0, 3), 10);
+      created = new Date(Date.UTC(
+        parseInt(tsMatch[1], 10), parseInt(tsMatch[2], 10) - 1, parseInt(tsMatch[3], 10),
+        parseInt(tsMatch[4], 10), parseInt(tsMatch[5], 10), parseInt(tsMatch[6], 10), ms
+      )).toISOString();
+    }
+    const metaCreatedAt = reasonixBranchMetaField(branchMeta, 'created_at', 'CreatedAt');
+    if (metaCreatedAt) created = new Date(metaCreatedAt).toISOString();
+
+    // 读取消息流统计（限流：只统计前 N 行即可，但为准确 messageCount 需要全读）
+    let firstPrompt = null;
+    let messageCount = 0;
+    let lastTs = null;
+    const content = fs.readFileSync(filePath, 'utf-8');
+    for (const obj of collectReasonixMessageObjs(content.split(/\r?\n/))) {
+      if (obj.role === 'user' || obj.role === 'assistant') {
+        messageCount++;
+        if (!firstPrompt && obj.role === 'user') {
+          const t = String(obj.content || obj.raw_content || '').trim();
+          if (t && !isInternalFirstPrompt(t) && !isReasonixInjectedUserText(t)) firstPrompt = t.substring(0, 100);
+        }
+      }
+      if (obj.createdAt && (!lastTs || obj.createdAt > lastTs)) lastTs = obj.createdAt;
+    }
+
+    const modified = lastTs ? new Date(lastTs).toISOString() : stat.mtime.toISOString();
+    const sidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sessionId);
+    const topicTitle = reasonixBranchMetaField(branchMeta, 'topic_title', 'TopicTitle')
+      || reasonixBranchMetaField(branchMeta, 'custom_title', 'CustomTitle');
+    const branchName = reasonixBranchMetaField(branchMeta, 'name', 'Name');
+    const preview = reasonixBranchMetaField(branchMeta, 'preview', 'Preview');
+    const meta = {
+      sessionId,
+      firstPrompt: firstPrompt || 'No prompt',
+      customName: sidecar.customName || null,
+      displayName: sidecar.customName
+        || topicTitle
+        || branchName
+        || preview
+        || (firstPrompt || 'Untitled'),
+      messageCount,
+      created,
+      modified,
+      gitBranch: null,
+      projectPath: reasonixBranchMetaField(branchMeta, 'workspace_root', 'WorkspaceRoot'),
+      tags: sidecar.tags || [],
+      isFavorite: sidecar.isFavorite || false,
+      isDeleted: sidecar.isDeleted || false,
+      source: 'reasonix',
+      model: reasonixBranchMetaField(branchMeta, 'model', 'Model'),
+    };
+    sessionCache.set(cacheKey, { mtime: stat.mtimeMs, sidecarMtime, branchMetaMtime, data: meta });
+    return meta;
+  } catch {
+    return null;
+  }
+}
+
+// Reasonix 项目缓存（30 秒 TTL）
+const reasonixProjectCache = new Map();
+let reasonixProjectCacheTime = 0;
+const REASONIX_CACHE_TTL = 30000;
+
+/**
+ * 列出 Reasonix 项目（按 项目目录/全局 分组）。
+ * 返回 [{ projectId, projectPath, sessions: [{ sessionId, filePath, displayName, modified }] }]
+ */
+function listReasonixProjects() {
+  const projectMap = new Map();
+  const desktopMap = readReasonixDesktopProjects();
+
+  // 1) 项目级会话: projects/<slug>/sessions/
+  try {
+    if (fs.existsSync(REASONIX_PROJECTS_DIR)) {
+      for (const slugDir of fs.readdirSync(REASONIX_PROJECTS_DIR, { withFileTypes: true })) {
+        if (!slugDir.isDirectory() || slugDir.name.startsWith('.')) continue;
+        const sessionsDir = path.join(REASONIX_PROJECTS_DIR, slugDir.name, 'sessions');
+        if (!fs.existsSync(sessionsDir)) continue;
+
+        // 先收集该目录下所有会话与各自的候选项目路径
+        const collected = [];
+        let bestPath = null;
+        for (const filePath of findReasonixJsonlFiles(sessionsDir)) {
+          const sessionId = reasonixSessionIdFromPath(filePath);
+          let stat;
+          try { stat = fs.statSync(filePath); } catch { continue; }
+          const branchMeta = readReasonixBranchMeta(filePath);
+          collected.push({ filePath, sessionId, stat, branchMeta });
+          if (!bestPath) {
+            const ws = reasonixBranchMetaField(branchMeta, 'workspace_root', 'WorkspaceRoot');
+            if (ws) bestPath = ws;
+            else if (branchMeta && desktopMap.get(branchMeta.topic_id)) bestPath = desktopMap.get(branchMeta.topic_id);
+          }
+        }
+        // 内容探测兜底（任意一个会话探测到路径即用，取最长的更稳）
+        if (!bestPath) {
+          for (const c of collected) {
+            const p = detectReasonixProjectPath(c.filePath);
+            if (p) {
+              bestPath = p;
+              break;
+            }
+          }
+        }
+        const projectPath = bestPath || decodeReasonixSlug(slugDir.name);
+        const projectId = 'reasonix:' + slugDir.name;
+        if (collected.length === 0) continue;
+        const sessions = collected.map(({ filePath, sessionId, stat, branchMeta }) => ({
+          sessionId,
+          filePath,
+          displayName: reasonixBranchMetaField(branchMeta, 'topic_title', 'TopicTitle')
+            || reasonixBranchMetaField(branchMeta, 'custom_title', 'CustomTitle')
+            || reasonixBranchMetaField(branchMeta, 'name', 'Name')
+            || reasonixBranchMetaField(branchMeta, 'preview', 'Preview'),
+          modified: stat.mtime.toISOString(),
+          model: reasonixBranchMetaField(branchMeta, 'model', 'Model'),
+        }));
+        projectMap.set(projectId, { projectId, projectPath, sessions });
+      }
+    }
+  } catch { /* ignore */ }
+
+  // 2) 全局平铺会话: sessions/ —— 按 workspace_root 细分（避免把多项目会话挂到同一项目）
+  try {
+    if (fs.existsSync(REASONIX_SESSIONS_DIR)) {
+      const globalByRoot = new Map(); // root(或 '') -> { root, sessions[] }
+      for (const filePath of findReasonixJsonlFiles(REASONIX_SESSIONS_DIR)) {
+        const sessionId = reasonixSessionIdFromPath(filePath);
+        let stat;
+        try { stat = fs.statSync(filePath); } catch { continue; }
+        const branchMeta = readReasonixBranchMeta(filePath);
+        const root = reasonixBranchMetaField(branchMeta, 'workspace_root', 'WorkspaceRoot')
+          || (branchMeta && desktopMap.get(branchMeta.topic_id))
+          || detectReasonixProjectPath(filePath);
+        const key = root || '';
+        if (!globalByRoot.has(key)) globalByRoot.set(key, { root: root || null, sessions: [] });
+        globalByRoot.get(key).sessions.push({
+          sessionId,
+          filePath,
+          displayName: reasonixBranchMetaField(branchMeta, 'topic_title', 'TopicTitle')
+            || reasonixBranchMetaField(branchMeta, 'custom_title', 'CustomTitle')
+            || reasonixBranchMetaField(branchMeta, 'name', 'Name')
+            || reasonixBranchMetaField(branchMeta, 'preview', 'Preview'),
+          modified: stat.mtime.toISOString(),
+          model: reasonixBranchMetaField(branchMeta, 'model', 'Model'),
+        });
+      }
+      for (const [key, g] of globalByRoot) {
+        if (g.sessions.length === 0) continue;
+        const projectId = g.root
+          ? 'reasonix:global:' + g.root.replace(/[\\/:]/g, '-').replace(/^-/, '')
+          : 'reasonix:global';
+        projectMap.set(projectId, {
+          projectId,
+          projectPath: g.root || 'unknown',
+          sessions: g.sessions,
+        });
+      }
+    }
+  } catch { /* ignore */ }
+
+  return Array.from(projectMap.values());
+}
+
+function getReasonixProjects() {
+  const now = Date.now();
+  if (now - reasonixProjectCacheTime < REASONIX_CACHE_TTL && reasonixProjectCache.size > 0) {
+    return Array.from(reasonixProjectCache.values());
+  }
+  const projects = listReasonixProjects();
+  reasonixProjectCache.clear();
+  for (const p of projects) {
+    reasonixProjectCache.set(p.projectId, p);
+  }
+  reasonixProjectCacheTime = now;
+  return projects;
+}
+
+function findReasonixSessionFile(sessionId) {
+  const projects = getReasonixProjects();
+  for (const proj of projects) {
+    for (const sess of proj.sessions) {
+      if (sess.sessionId === sessionId) return sess.filePath;
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Oh My PI (omp) 数据源
+// 目录布局: ~/.omp/agent/sessions/<cwd编码目录>/<ISO时间戳(冒号点->-) >_<uuidv7>.jsonl
+// 文件结构（JSONL）：
+//   第1行  title slot: {"type":"title","v":1,"title":"...","source":"auto|user","updatedAt":"ISO"}
+//   第2行  session header: {"type":"session","version":3,"id":"<uuidv7>","timestamp":"ISO",
+//                            "cwd":"D:\\...","title":"...","titleSource":"auto"}
+//   第3行起 entries: {"type":"message|model_change|custom|...","id":"<8hex>","parentId":"...",
+//                      "timestamp":"ISO", "message":{role,content:[...],timestamp:<ms>,usage?}}
+// ---------------------------------------------------------------------------
+
+function isOmpProject(pid) {
+  return pid.startsWith('omp:');
+}
+
+/**
+ * 找 omp 会话文件：<sessions>/<项目目录>/*.jsonl（两层）。
+ * 跳过顶层非项目目录（session-meta、点开头目录）。
+ * 子代理 artifacts 目录在第三层，天然不匹配。
+ */
+function findOmpJsonlFiles() {
+  const results = [];
+  try {
+    for (const projDir of fs.readdirSync(OMP_SESSIONS_DIR, { withFileTypes: true })) {
+      if (!projDir.isDirectory() || projDir.name.startsWith('.') || projDir.name === 'session-meta') continue;
+      let files;
+      try {
+        files = fs.readdirSync(path.join(OMP_SESSIONS_DIR, projDir.name));
+      } catch { continue; }
+      for (const f of files) {
+        if (f.endsWith('.jsonl')) {
+          results.push(path.join(OMP_SESSIONS_DIR, projDir.name, f));
+        }
+      }
+    }
+  } catch { /* directory doesn't exist */ }
+  return results;
+}
+
+/**
+ * omp 会话 ID：文件名 "_" 后的 UUIDv7 段。
+ * 如 "2026-08-07T08-12-02-788Z_019fdb47-7b64-7000-9063-f60be50ff549.jsonl" -> "019fdb47-..."
+ */
+function ompSessionIdFromPath(filePath) {
+  const base = path.basename(filePath, '.jsonl');
+  const idx = base.lastIndexOf('_');
+  return idx >= 0 ? base.substring(idx + 1) : base;
+}
+
+/**
+ * 读取 omp 会话头（title slot + session header），带 mtime 缓存。
+ * 返回 { id, title, titleSource, timestamp, cwd }。
+ */
+function readOmpSessionHead(filePath) {
+  const cacheKey = 'omp-head:' + filePath;
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return null; }
+
+  const cached = sessionCache.get(cacheKey);
+  if (cached && cached.mtime === stat.mtimeMs) return cached.data;
+
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(Math.min(65536, stat.size));
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const content = buf.toString('utf-8', 0, bytesRead);
+
+    const head = { id: null, title: null, titleSource: null, timestamp: null, cwd: null };
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let obj;
+      try { obj = JSON.parse(line); } catch { continue; }
+      if (obj.type === 'title') {
+        head.title = obj.title || head.title;
+        head.titleSource = obj.source || head.titleSource;
+      } else if (obj.type === 'session') {
+        head.id = obj.id || head.id;
+        head.timestamp = obj.timestamp || head.timestamp;
+        head.cwd = obj.cwd || head.cwd;
+        if (!head.title) head.title = obj.title || null;
+        break;
+      }
+    }
+    sessionCache.set(cacheKey, { mtime: stat.mtimeMs, data: head });
+    return head;
+  } catch { /* ignore */ }
+  return null;
+}
+
+/**
+ * 将 omp 项目目录名解码为可读路径。
+ *   "--D--Documents-x--" -> "D:\Documents\x"（Windows 绝对路径）
+ *   "-Documents-foo"     -> "~/Documents/foo"（home 内相对路径）
+ *   "abs-<name>-<hash>"  -> null（旧哈希目录名，无法解码，用 header.cwd）
+ */
+function decodeOmpDirName(name) {
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  const absMatch = name.match(/^--([A-Za-z])--(.*)--$/);
+  if (absMatch) return absMatch[1] + ':' + sep + absMatch[2].replace(/-/g, sep);
+  if (name.startsWith('-') && !name.startsWith('--')) {
+    return path.join(os.homedir(), name.replace(/^-/, '').replace(/-/g, sep));
+  }
+  return null;
+}
+
+/**
+ * omp message entry -> 内部消息格式。
+ */
+function ompMessageToInternal(entry) {
+  const msg = entry.message;
+  const ts = entry.timestamp
+    ? new Date(entry.timestamp).toISOString()
+    : (msg.timestamp ? new Date(msg.timestamp).toISOString() : null);
+  const textOf = (blocks) => (Array.isArray(blocks) ? blocks
+    .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+    .map(b => b.text).join('\n') : '');
+
+  if (msg.role === 'user' || msg.role === 'developer') {
+    const text = stripXmlTags(textOf(msg.content));
+    if (!text) return null;
+    return { type: 'user', timestamp: ts, text };
+  }
+
+  if (msg.role === 'assistant') {
+    const blocks = [];
+    for (const b of (Array.isArray(msg.content) ? msg.content : [])) {
+      if (!b) continue;
+      if (b.type === 'thinking' && b.thinking) {
+        blocks.push({ type: 'thinking', thinking: b.thinking });
+      } else if (b.type === 'text' && b.text) {
+        blocks.push({ type: 'text', text: b.text });
+      } else if (b.type === 'toolCall' && b.name) {
+        let input = b.arguments;
+        if (typeof input === 'string') {
+          try { input = JSON.parse(input); } catch { /* keep raw */ }
+        }
+        blocks.push({ type: 'tool_use', name: b.name, input: input === undefined ? null : input });
+      }
+    }
+    if (blocks.length === 0) return null;
+    const usage = msg.usage ? {
+      input_tokens: msg.usage.input || 0,
+      output_tokens: msg.usage.output || 0,
+      cache_creation_input_tokens: msg.usage.cacheWrite || 0,
+      cache_read_input_tokens: msg.usage.cacheRead || 0,
+    } : null;
+    return { type: 'assistant', timestamp: ts, model: entry._model || null, usage, blocks };
+  }
+
+  if (msg.role === 'toolResult') {
+    return {
+      type: 'tool', timestamp: ts,
+      name: msg.toolName || 'tool', toolCallId: msg.toolCallId || null,
+      text: textOf(msg.content) || '', isError: !!msg.isError,
+    };
+  }
+
+  if (msg.role === 'bashExecution' || msg.role === 'pythonExecution') {
+    const isBash = msg.role === 'bashExecution';
+    const label = isBash ? 'bash' : 'python';
+    let text = '';
+    if (isBash) {
+      text = (msg.command ? '$ ' + msg.command : '') + (msg.output ? '\n' + msg.output : '');
+    } else {
+      text = (msg.code ? msg.code : '') + (msg.output ? '\n' + msg.output : '');
+    }
+    return { type: 'tool', timestamp: ts, name: label, toolCallId: null, text: text || '', isError: !!msg.exitCode };
+  }
+
+  return null;
+}
+
+/**
+ * 读取 omp 会话完整数据（头 + 消息 + 统计），带缓存。供 meta 提取与消息解析复用。
+ */
+function readOmpSessionData(filePath) {
+  const sessionId = ompSessionIdFromPath(filePath);
+  const cacheKey = 'omp:' + filePath;
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return null; }
+
+  let sidecarMtime = 0;
+  try { sidecarMtime = fs.statSync(path.join(OMP_SESSION_META_DIR, sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
+
+  const cached = sessionCache.get(cacheKey);
+  if (cached && cached.mtime === stat.mtimeMs && cached.sidecarMtime === sidecarMtime) {
+    return cached.data;
+  }
+
+  try {
+    const content = fs.readFileSync(filePath, 'utf-8');
+    const entries = [];
+    let head = { id: null, title: null, titleSource: null, timestamp: null, cwd: null };
+    let currentModel = null;
+    let firstTs = null;
+    let lastTs = null;
+    let firstUserText = null;
+
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let obj;
+      try { obj = JSON.parse(line); } catch { continue; }
+      if (obj.type === 'title') {
+        head.title = obj.title || head.title;
+        head.titleSource = obj.source || head.titleSource;
+        continue;
+      }
+      if (obj.type === 'session') {
+        head.id = obj.id || head.id;
+        head.timestamp = obj.timestamp || head.timestamp;
+        head.cwd = obj.cwd || head.cwd;
+        if (!head.title) head.title = obj.title || null;
+        continue;
+      }
+      if (obj.type === 'model_change' && obj.model) {
+        currentModel = obj.model; // 记录切换后的模型，供后续 assistant 消息使用
+        continue;
+      }
+      if (obj.type === 'message' && obj.message && typeof obj.message.role === 'string') {
+        obj._model = currentModel;
+        entries.push(obj);
+        if (obj.timestamp) {
+          if (!firstTs || obj.timestamp < firstTs) firstTs = obj.timestamp;
+          if (!lastTs || obj.timestamp > lastTs) lastTs = obj.timestamp;
+        }
+        if (!firstUserText && obj.message.role === 'user' && Array.isArray(obj.message.content)) {
+          const t = obj.message.content
+            .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+            .map(b => b.text).join('\n').trim();
+          if (t) firstUserText = t.substring(0, 100);
+        }
+      }
+    }
+
+    // Token 用量聚合（assistant usage）
+    const usageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    let messageCount = 0;
+    for (const e of entries) {
+      const m = e.message;
+      if (m.role === 'user' || m.role === 'assistant') messageCount++;
+      if (m.role === 'assistant' && m.usage) {
+        usageTotals.input += m.usage.input || 0;
+        usageTotals.output += m.usage.output || 0;
+        usageTotals.cacheRead += m.usage.cacheRead || 0;
+        usageTotals.cacheWrite += m.usage.cacheWrite || 0;
+      }
+    }
+
+    const data = {
+      head,
+      entries,
+      messageCount,
+      usageTotals,
+      model: currentModel, // 会话内最后一次 model_change 的模型
+      created: head.timestamp || (firstTs ? new Date(firstTs).toISOString() : stat.birthtime.toISOString()),
+      modified: lastTs ? new Date(lastTs).toISOString() : stat.mtime.toISOString(),
+      firstPrompt: firstUserText || null,
+    };
+    sessionCache.set(cacheKey, { mtime: stat.mtimeMs, sidecarMtime, data });
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 提取 omp 会话元数据。
+ */
+function extractOmpSessionMeta(filePath, sessionId, projectPath) {
+  const data = readOmpSessionData(filePath);
+  if (!data) return null;
+  const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, sessionId);
+  const headTitle = data.head.title || null;
+  return {
+    sessionId,
+    firstPrompt: data.firstPrompt || 'No prompt',
+    customName: sidecar.customName || null,
+    displayName: sidecar.customName || headTitle || data.firstPrompt || 'Untitled',
+    messageCount: data.messageCount,
+    created: data.created,
+    modified: data.modified,
+    gitBranch: null,
+    projectPath: projectPath || data.head.cwd || null,
+    tags: sidecar.tags || [],
+    isFavorite: sidecar.isFavorite || false,
+    isDeleted: sidecar.isDeleted || false,
+    source: 'omp',
+    model: data.model || null,
+  };
+}
+
+/**
+ * 解析 omp 会话为内部消息格式。
+ */
+function parseOmpSession(filePath) {
+  const data = readOmpSessionData(filePath);
+  if (!data) return { messages: [], customNameFromJsonl: null };
+  const rawMessages = [];
+  for (const entry of data.entries) {
+    const msg = ompMessageToInternal(entry);
+    if (msg) rawMessages.push(msg);
+  }
+  return { messages: mergeAssistantTurns(rawMessages), customNameFromJsonl: data.head.title || null };
+}
+
+// omp 项目缓存（30 秒 TTL）
+const ompProjectCache = new Map();
+let ompProjectCacheTime = 0;
+const OMP_CACHE_TTL = 30000;
+
+/**
+ * 列出 omp 项目（按 cwd 编码目录分组）。
+ */
+function listOmpProjects() {
+  const projectMap = new Map();
+  if (!fs.existsSync(OMP_SESSIONS_DIR)) return [];
+
+  for (const filePath of findOmpJsonlFiles()) {
+    const head = readOmpSessionHead(filePath);
+    const sessionId = ompSessionIdFromPath(filePath);
+    let stat;
+    try { stat = fs.statSync(filePath); } catch { continue; }
+
+    const projDirName = path.basename(path.dirname(filePath));
+    const projectId = 'omp:' + projDirName;
+    // 项目路径优先取 session header 的 cwd（最准确），否则解码目录名
+    const projectPath = (head && head.cwd) || decodeOmpDirName(projDirName) || 'unknown';
+
+    if (!projectMap.has(projectId)) {
+      projectMap.set(projectId, { projectId, projectPath, sessions: [] });
+    }
+    projectMap.get(projectId).sessions.push({
+      sessionId,
+      filePath,
+      displayName: (head && head.title) || null,
+      modified: stat.mtime.toISOString(),
+      model: null,
+    });
+  }
+  return Array.from(projectMap.values());
+}
+
+function getOmpProjects() {
+  const now = Date.now();
+  if (now - ompProjectCacheTime < OMP_CACHE_TTL && ompProjectCache.size > 0) {
+    return Array.from(ompProjectCache.values());
+  }
+  const projects = listOmpProjects();
+  ompProjectCache.clear();
+  for (const p of projects) {
+    ompProjectCache.set(p.projectId, p);
+  }
+  ompProjectCacheTime = now;
+  return projects;
+}
+
+function findOmpSessionFile(sessionId) {
+  const projects = getOmpProjects();
+  for (const proj of projects) {
+    for (const sess of proj.sessions) {
+      if (sess.sessionId === sessionId) return sess.filePath;
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // 合并项目的 ID 映射：主ID -> 所有ID列表
 // ---------------------------------------------------------------------------
 const mergedProjectIds = new Map(); // 主ID -> [所有ID]
@@ -1491,6 +2386,72 @@ function getMergedProjects() {
     }
   }
   for (const [key, proj] of opencodeMap) {
+    projects.push(proj);
+    if (proj.ids.length > 1) {
+      mergedProjectIds.set(proj.id, proj.ids);
+    }
+  }
+
+  // Reasonix 项目（按路径合并）
+  const reasonixMap = new Map();
+  const reasonixProjects = getReasonixProjects();
+  for (const rp of reasonixProjects) {
+    const sessionCount = rp.sessions.filter(s => {
+      const meta = extractReasonixSessionMeta(s.filePath, s.sessionId);
+      return meta && meta.messageCount > 0 && !meta.isDeleted;
+    }).length;
+    if (sessionCount === 0) continue;
+
+    const displayPath = normalizePath(rp.projectPath || 'unknown');
+
+    if (reasonixMap.has(displayPath)) {
+      reasonixMap.get(displayPath).sessionCount += sessionCount;
+      reasonixMap.get(displayPath).ids.push(rp.projectId);
+    } else {
+      reasonixMap.set(displayPath, {
+        id: rp.projectId,
+        ids: [rp.projectId],
+        name: displayPath,
+        shortName: displayPath,
+        sessionCount,
+        source: 'reasonix',
+      });
+    }
+  }
+  for (const [key, proj] of reasonixMap) {
+    projects.push(proj);
+    if (proj.ids.length > 1) {
+      mergedProjectIds.set(proj.id, proj.ids);
+    }
+  }
+
+  // omp 项目（按路径合并）
+  const ompMap = new Map();
+  const ompProjects = getOmpProjects();
+  for (const op of ompProjects) {
+    const sessionCount = op.sessions.filter(s => {
+      const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, s.sessionId);
+      return !sidecar.isDeleted;
+    }).length;
+    if (sessionCount === 0) continue;
+
+    const displayPath = normalizePath(op.projectPath || 'unknown');
+
+    if (ompMap.has(displayPath)) {
+      ompMap.get(displayPath).sessionCount += sessionCount;
+      ompMap.get(displayPath).ids.push(op.projectId);
+    } else {
+      ompMap.set(displayPath, {
+        id: op.projectId,
+        ids: [op.projectId],
+        name: displayPath,
+        shortName: displayPath,
+        sessionCount,
+        source: 'omp',
+      });
+    }
+  }
+  for (const [key, proj] of ompMap) {
     projects.push(proj);
     if (proj.ids.length > 1) {
       mergedProjectIds.set(proj.id, proj.ids);
@@ -1675,6 +2636,100 @@ function buildUnifiedSessions(opts) {
     }
   }
 
+  // --- Reasonix ---
+  if (!sourceFilter || sourceFilter === 'reasonix') {
+    const reasonixProjects = getReasonixProjects();
+    for (const rp of reasonixProjects) {
+      for (const sess of rp.sessions) {
+        if (lite) {
+          const sidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sess.sessionId);
+          if (sidecar.isDeleted) continue;
+          const customName = sidecar.customName || null;
+          const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
+          allSessions.push({
+            sessionId: sess.sessionId,
+            title,
+            projectId: rp.projectId,
+            projectDir: rp.projectPath || null,
+            source: 'reasonix',
+            createdAt: null,
+            lastActiveAt: sess.modified || null,
+            messageCount: 0,
+            tags: sidecar.tags || [],
+            isFavorite: !!sidecar.isFavorite,
+            resumeCommand: `reasonix --resume ${sess.sessionId}`,
+            sourcePath: sess.filePath,
+            lite: true,
+          });
+        } else {
+          const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId);
+          if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
+          allSessions.push({
+            sessionId: meta.sessionId,
+            title: meta.displayName,
+            projectId: rp.projectId,
+            projectDir: rp.projectPath || null,
+            source: 'reasonix',
+            createdAt: meta.created,
+            lastActiveAt: meta.modified,
+            messageCount: meta.messageCount,
+            tags: meta.tags,
+            isFavorite: meta.isFavorite,
+            resumeCommand: `reasonix --resume ${meta.sessionId}`,
+            sourcePath: sess.filePath,
+          });
+        }
+      }
+    }
+  }
+
+  // --- omp ---
+  if (!sourceFilter || sourceFilter === 'omp') {
+    const ompProjects = getOmpProjects();
+    for (const op of ompProjects) {
+      for (const sess of op.sessions) {
+        if (lite) {
+          const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, sess.sessionId);
+          if (sidecar.isDeleted) continue;
+          const customName = sidecar.customName || null;
+          const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
+          allSessions.push({
+            sessionId: sess.sessionId,
+            title,
+            projectId: op.projectId,
+            projectDir: op.projectPath || null,
+            source: 'omp',
+            createdAt: null,
+            lastActiveAt: sess.modified || null,
+            messageCount: 0,
+            tags: sidecar.tags || [],
+            isFavorite: !!sidecar.isFavorite,
+            resumeCommand: `omp --resume ${sess.sessionId}`,
+            sourcePath: sess.filePath,
+            lite: true,
+          });
+        } else {
+          const meta = extractOmpSessionMeta(sess.filePath, sess.sessionId, op.projectPath);
+          if (!meta || meta.isDeleted) continue;
+          allSessions.push({
+            sessionId: meta.sessionId,
+            title: meta.displayName,
+            projectId: op.projectId,
+            projectDir: op.projectPath || null,
+            source: 'omp',
+            createdAt: meta.created,
+            lastActiveAt: meta.modified,
+            messageCount: meta.messageCount,
+            tags: meta.tags,
+            isFavorite: meta.isFavorite,
+            resumeCommand: `omp --resume ${meta.sessionId}`,
+            sourcePath: sess.filePath,
+          });
+        }
+      }
+    }
+  }
+
   return sortUnifiedSessions(allSessions);
 }
 
@@ -1737,6 +2792,44 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
         const meta = extractOpenCodeSessionMeta(pid, sess);
         if (!meta.isDeleted) {
           sessions.push(meta);
+        }
+      }
+      sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
+      return res.json(sessions);
+    }
+
+    // Handle Reasonix projects
+    if (isReasonixProject(pid)) {
+      const reasonixProjects = getReasonixProjects();
+      const allIds = mergedProjectIds.get(pid) || [pid];
+      const sessions = [];
+      for (const rp of reasonixProjects) {
+        if (allIds.includes(rp.projectId)) {
+          for (const sess of rp.sessions) {
+            const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId);
+            if (meta && meta.messageCount > 0 && !meta.isDeleted) {
+              sessions.push(meta);
+            }
+          }
+        }
+      }
+      sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
+      return res.json(sessions);
+    }
+
+    // Handle omp projects
+    if (isOmpProject(pid)) {
+      const ompProjects = getOmpProjects();
+      const allIds = mergedProjectIds.get(pid) || [pid];
+      const sessions = [];
+      for (const op of ompProjects) {
+        if (allIds.includes(op.projectId)) {
+          for (const sess of op.sessions) {
+            const meta = extractOmpSessionMeta(sess.filePath, sess.sessionId, op.projectPath);
+            if (!meta.isDeleted) {
+              sessions.push(meta);
+            }
+          }
         }
       }
       sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
@@ -1807,6 +2900,64 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
         fileChanges: [], // OpenCode doesn't track file changes in the same way
         totalMessages: data.messageCount,
         page: 1,
+        totalPages: 1,
+      });
+    }
+
+    // Handle Reasonix sessions
+    if (isReasonixProject(pid)) {
+      const reasonixFile = findReasonixSessionFile(sid);
+      if (!reasonixFile || !fs.existsSync(reasonixFile)) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+
+      const { messages, customNameFromJsonl } = parseReasonixMessages(reasonixFile);
+      const sidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sid);
+      const customName = sidecar.customName || customNameFromJsonl || null;
+      const tags = sidecar.tags || [];
+      const isFavorite = sidecar.isFavorite || false;
+      const branchMeta = readReasonixBranchMeta(reasonixFile);
+
+      return res.json({
+        source: 'reasonix',
+        messages,
+        model: reasonixBranchMetaField(branchMeta, 'model', 'Model'),
+        customName,
+        tags,
+        isFavorite,
+        fileChanges: [], // Reasonix 不记录文件变更（Diff 视图不适用）
+        totalMessages: messages.length,
+        page: 1,
+        pageSize: messages.length,
+        totalPages: 1,
+      });
+    }
+
+    // Handle omp sessions
+    if (isOmpProject(pid)) {
+      const ompFile = findOmpSessionFile(sid);
+      if (!ompFile || !fs.existsSync(ompFile)) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+
+      const { messages, customNameFromJsonl } = parseOmpSession(ompFile);
+      const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, sid);
+      const customName = sidecar.customName || customNameFromJsonl || null;
+      const tags = sidecar.tags || [];
+      const isFavorite = sidecar.isFavorite || false;
+      const ompData = readOmpSessionData(ompFile);
+
+      return res.json({
+        source: 'omp',
+        messages,
+        model: ompData && ompData.model || null,
+        customName,
+        tags,
+        isFavorite,
+        fileChanges: [], // omp 不记录文件变更（Diff 视图不适用）
+        totalMessages: messages.length,
+        page: 1,
+        pageSize: messages.length,
         totalPages: 1,
       });
     }
@@ -1906,6 +3057,28 @@ app.post('/api/sessions/batch-meta', (req, res) => {
           if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
           existing.updatedAt = new Date().toISOString();
           writeOpenCodeSidecarMeta(sid, existing);
+        } else if (isReasonixProject(pid)) {
+          existing = readSidecarMeta(REASONIX_SESSION_META_DIR, sid);
+          if (patch.customName !== undefined) existing.customName = patch.customName;
+          if (patch.tags !== undefined) existing.tags = patch.tags;
+          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
+          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
+          existing.updatedAt = new Date().toISOString();
+          writeSidecarMeta(REASONIX_SESSION_META_DIR, sid, existing);
+          for (const [key] of sessionCache) {
+            if (String(key).includes(sid)) sessionCache.delete(key);
+          }
+        } else if (isOmpProject(pid)) {
+          existing = readSidecarMeta(OMP_SESSION_META_DIR, sid);
+          if (patch.customName !== undefined) existing.customName = patch.customName;
+          if (patch.tags !== undefined) existing.tags = patch.tags;
+          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
+          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
+          existing.updatedAt = new Date().toISOString();
+          writeSidecarMeta(OMP_SESSION_META_DIR, sid, existing);
+          for (const [key] of sessionCache) {
+            if (String(key).includes(sid)) sessionCache.delete(key);
+          }
         } else if (isCodexProject(pid)) {
           existing = readSidecarMeta(CODEX_SESSIONS_DIR, sid);
           if (patch.customName !== undefined) existing.customName = patch.customName;
@@ -1975,6 +3148,50 @@ app.put('/api/projects/:pid/sessions/:sid/meta', (req, res) => {
       existing.updatedAt = new Date().toISOString();
 
       writeOpenCodeSidecarMeta(sid, existing);
+      return res.json({ ok: true, meta: existing });
+    }
+
+    // Handle Reasonix sessions
+    if (isReasonixProject(pid)) {
+      const reasonixFile = findReasonixSessionFile(sid);
+      if (!reasonixFile) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+      const { customName, tags, isFavorite, isDeleted } = req.body;
+      const existing = readSidecarMeta(REASONIX_SESSION_META_DIR, sid);
+
+      if (customName !== undefined) existing.customName = customName;
+      if (tags !== undefined) existing.tags = tags;
+      if (isFavorite !== undefined) existing.isFavorite = isFavorite;
+      if (isDeleted !== undefined) existing.isDeleted = isDeleted;
+      existing.updatedAt = new Date().toISOString();
+
+      writeSidecarMeta(REASONIX_SESSION_META_DIR, sid, existing);
+      for (const [key] of sessionCache) {
+        if (String(key).includes(sid)) sessionCache.delete(key);
+      }
+      return res.json({ ok: true, meta: existing });
+    }
+
+    // Handle omp sessions
+    if (isOmpProject(pid)) {
+      const ompFile = findOmpSessionFile(sid);
+      if (!ompFile) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+      const { customName, tags, isFavorite, isDeleted } = req.body;
+      const existing = readSidecarMeta(OMP_SESSION_META_DIR, sid);
+
+      if (customName !== undefined) existing.customName = customName;
+      if (tags !== undefined) existing.tags = tags;
+      if (isFavorite !== undefined) existing.isFavorite = isFavorite;
+      if (isDeleted !== undefined) existing.isDeleted = isDeleted;
+      existing.updatedAt = new Date().toISOString();
+
+      writeSidecarMeta(OMP_SESSION_META_DIR, sid, existing);
+      for (const [key] of sessionCache) {
+        if (String(key).includes(sid)) sessionCache.delete(key);
+      }
       return res.json({ ok: true, meta: existing });
     }
 
@@ -2176,6 +3393,122 @@ app.get('/api/search', (req, res) => {
                   timestamp: obj.timestamp || null,
                 });
               }
+            }
+          }
+        }
+      }
+    }
+
+    // Search Reasonix sessions
+    if (results.length < MAX_RESULTS) {
+      const reasonixProjectsSearch = getReasonixProjects();
+      const targetReasonix = projectFilter
+        ? reasonixProjectsSearch.filter(p => p.projectId === projectFilter)
+        : reasonixProjectsSearch;
+
+      outerReasonix:
+      for (const rp of targetReasonix) {
+        for (const sess of rp.sessions) {
+          if (results.length >= MAX_RESULTS) break outerReasonix;
+
+          const reasonixSidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sess.sessionId);
+          if (reasonixSidecar.isDeleted) continue;
+
+          let content;
+          try { content = fs.readFileSync(sess.filePath, 'utf-8'); } catch { continue; }
+
+          for (const obj of collectReasonixMessageObjs(content.split(/\r?\n/))) {
+            if (results.length >= MAX_RESULTS) break;
+
+            let searchText = null;
+            if (obj.role === 'user') {
+              searchText = String(obj.content || obj.raw_content || '');
+            } else if (obj.role === 'assistant') {
+              searchText = String(obj.content || '');
+            }
+            if (!searchText) continue;
+
+            const lowerText = searchText.toLowerCase();
+            const idx = lowerText.indexOf(query);
+            if (idx !== -1) {
+              const contextStart = Math.max(0, idx - 50);
+              const contextEnd = Math.min(searchText.length, idx + query.length + 50);
+              const matchContext = (contextStart > 0 ? '...' : '') +
+                searchText.substring(contextStart, contextEnd) +
+                (contextEnd < searchText.length ? '...' : '');
+
+              results.push({
+                projectId: rp.projectId,
+                projectName: rp.projectPath,
+                sessionId: sess.sessionId,
+                sessionName: sess.displayName || sess.sessionId.substring(0, 8),
+                matchContext,
+                timestamp: obj.createdAt ? new Date(obj.createdAt).toISOString() : null,
+              });
+              break; // 每个会话最多一条命中
+            }
+          }
+        }
+      }
+    }
+
+    // Search omp sessions
+    if (results.length < MAX_RESULTS) {
+      const ompProjectsSearch = getOmpProjects();
+      const targetOmp = projectFilter
+        ? ompProjectsSearch.filter(p => p.projectId === projectFilter)
+        : ompProjectsSearch;
+
+      outerOmp:
+      for (const op of targetOmp) {
+        for (const sess of op.sessions) {
+          if (results.length >= MAX_RESULTS) break outerOmp;
+
+          const ompSidecar = readSidecarMeta(OMP_SESSION_META_DIR, sess.sessionId);
+          if (ompSidecar.isDeleted) continue;
+
+          let content;
+          try { content = fs.readFileSync(sess.filePath, 'utf-8'); } catch { continue; }
+
+          for (const line of content.split(/\r?\n/)) {
+            if (results.length >= MAX_RESULTS) break;
+            if (!line.trim()) continue;
+
+            let obj;
+            try { obj = JSON.parse(line); } catch { continue; }
+            if (obj.type !== 'message' || !obj.message || typeof obj.message.role !== 'string') continue;
+            const m = obj.message;
+            if (m.role !== 'user' && m.role !== 'assistant') continue;
+
+            let searchText = '';
+            if (Array.isArray(m.content)) {
+              searchText = m.content
+                .filter(b => b && (b.type === 'text' || b.type === 'thinking'))
+                .map(b => b.text || b.thinking || '')
+                .join('\n');
+            } else if (typeof m.content === 'string') {
+              searchText = m.content;
+            }
+            if (!searchText) continue;
+
+            const lowerText = searchText.toLowerCase();
+            const idx = lowerText.indexOf(query);
+            if (idx !== -1) {
+              const contextStart = Math.max(0, idx - 50);
+              const contextEnd = Math.min(searchText.length, idx + query.length + 50);
+              const matchContext = (contextStart > 0 ? '...' : '') +
+                searchText.substring(contextStart, contextEnd) +
+                (contextEnd < searchText.length ? '...' : '');
+
+              results.push({
+                projectId: op.projectId,
+                projectName: op.projectPath,
+                sessionId: sess.sessionId,
+                sessionName: sess.displayName || sess.sessionId.substring(0, 8),
+                matchContext,
+                timestamp: obj.timestamp || null,
+              });
+              break; // 每个会话最多一条命中
             }
           }
         }
@@ -2475,6 +3808,84 @@ app.get('/api/stats', (req, res) => {
       }
     }
 
+    // Aggregate Reasonix stats（Reasonix 消息不记录 per-message usage，只统计会话/消息数）
+    const reasonixStatsProjects = getReasonixProjects();
+    const targetReasonixStats = projectFilter
+      ? reasonixStatsProjects.filter(p => p.projectId === projectFilter)
+      : reasonixStatsProjects;
+
+    for (const rp of targetReasonixStats) {
+      for (const sess of rp.sessions) {
+        const reasonixStatsSidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sess.sessionId);
+        if (reasonixStatsSidecar.isDeleted) continue;
+        const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId);
+        if (!meta || meta.messageCount === 0) continue;
+        totalSessions++;
+        totalMessages += meta.messageCount;
+      }
+    }
+
+    // Aggregate omp stats（usage 挂在 assistant 消息的 usage 字段）
+    const ompStatsProjects = getOmpProjects();
+    const targetOmpStats = projectFilter
+      ? ompStatsProjects.filter(p => p.projectId === projectFilter)
+      : ompStatsProjects;
+
+    for (const op of targetOmpStats) {
+      let projectInput = 0;
+      let projectOutput = 0;
+      let projectSessionCount = 0;
+
+      for (const sess of op.sessions) {
+        const ompStatsSidecar = readSidecarMeta(OMP_SESSION_META_DIR, sess.sessionId);
+        if (ompStatsSidecar.isDeleted) continue;
+
+        const data = readOmpSessionData(sess.filePath);
+        if (!data || data.messageCount === 0) continue;
+        projectSessionCount++;
+        totalMessages += data.messageCount;
+
+        const u = data.usageTotals;
+        totalTokens.input += u.input;
+        totalTokens.output += u.output;
+        totalTokens.cacheRead += u.cacheRead;
+        totalTokens.cacheCreation += u.cacheWrite;
+        projectInput += u.input;
+        projectOutput += u.output;
+
+        // 每日聚合（按会话最后活动时间近似归属）
+        if (data.modified) {
+          const ts = new Date(data.modified);
+          if (ts >= thirtyDaysAgo) {
+            const dateStr = ts.toISOString().split('T')[0];
+            const existing = dailyMap.get(dateStr) || { input: 0, output: 0 };
+            existing.input += u.input;
+            existing.output += u.output;
+            dailyMap.set(dateStr, existing);
+          }
+        }
+
+        const model = data.model || 'omp';
+        const modelEntry = byModelMap.get(model) || { count: 0, input: 0, output: 0 };
+        modelEntry.count += 1;
+        modelEntry.input += u.input;
+        modelEntry.output += u.output;
+        byModelMap.set(model, modelEntry);
+      }
+
+      totalSessions += projectSessionCount;
+
+      if (projectInput > 0 || projectOutput > 0) {
+        byProjectMap.set(op.projectId, {
+          projectId: op.projectId,
+          projectName: op.projectPath,
+          input: projectInput,
+          output: projectOutput,
+          source: 'omp',
+        });
+      }
+    }
+
     // Build daily array sorted by date
     const daily = Array.from(dailyMap.entries())
       .map(([date, vals]) => ({ date, input: vals.input, output: vals.output }))
@@ -2582,6 +3993,72 @@ app.get('/api/timeline', (req, res) => {
       }
     }
 
+    // Add Reasonix sessions to the timeline
+    const reasonixProjectsTimeline = getReasonixProjects();
+    for (const rp of reasonixProjectsTimeline) {
+      const shortName = normalizePath(rp.projectPath);
+
+      for (const sess of rp.sessions) {
+        const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId);
+        if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
+
+        const dateStr = meta.created
+          ? new Date(meta.created).toISOString().split('T')[0]
+          : (meta.modified ? new Date(meta.modified).toISOString().split('T')[0] : null);
+        if (!dateStr) continue;
+
+        const sessionDate = new Date(dateStr);
+        if (sessionDate < startDate || sessionDate > endDate) continue;
+
+        if (!dayMap.has(dateStr)) {
+          dayMap.set(dateStr, { sessionCount: 0, messageCount: 0, totalTokens: 0, sessions: [] });
+        }
+        const day = dayMap.get(dateStr);
+        day.sessionCount++;
+        day.messageCount += meta.messageCount || 0;
+        day.sessions.push({
+          sessionId: sess.sessionId,
+          projectId: rp.projectId,
+          projectName: shortName,
+          title: meta.displayName || 'Untitled',
+          messageCount: meta.messageCount || 0,
+        });
+      }
+    }
+
+    // Add omp sessions to the timeline
+    const ompProjectsTimeline = getOmpProjects();
+    for (const op of ompProjectsTimeline) {
+      const shortName = normalizePath(op.projectPath);
+
+      for (const sess of op.sessions) {
+        const meta = extractOmpSessionMeta(sess.filePath, sess.sessionId, op.projectPath);
+        if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
+
+        const dateStr = meta.created
+          ? new Date(meta.created).toISOString().split('T')[0]
+          : (meta.modified ? new Date(meta.modified).toISOString().split('T')[0] : null);
+        if (!dateStr) continue;
+
+        const sessionDate = new Date(dateStr);
+        if (sessionDate < startDate || sessionDate > endDate) continue;
+
+        if (!dayMap.has(dateStr)) {
+          dayMap.set(dateStr, { sessionCount: 0, messageCount: 0, totalTokens: 0, sessions: [] });
+        }
+        const day = dayMap.get(dateStr);
+        day.sessionCount++;
+        day.messageCount += meta.messageCount || 0;
+        day.sessions.push({
+          sessionId: sess.sessionId,
+          projectId: op.projectId,
+          projectName: shortName,
+          title: meta.displayName || 'Untitled',
+          messageCount: meta.messageCount || 0,
+        });
+      }
+    }
+
     // Aggregate token usage per day by scanning JSONL files
     for (const { dirPath } of projectDirs) {
       let files;
@@ -2646,6 +4123,32 @@ app.get('/api/tags', (req, res) => {
         metaFiles = fs.readdirSync(metaDir).filter(f => f.endsWith('.json'));
       } catch { continue; }
 
+      for (const mf of metaFiles) {
+        try {
+          const meta = JSON.parse(fs.readFileSync(path.join(metaDir, mf), 'utf-8'));
+          if (Array.isArray(meta.tags)) {
+            for (const tag of meta.tags) {
+              if (typeof tag === 'string' && tag.trim()) {
+                allTags.add(tag.trim());
+              }
+            }
+          }
+        } catch { /* ignore */ }
+      }
+    }
+
+    // Reasonix / omp / Codex / OpenCode 的 sidecar 标签
+    const extraMetaDirs = [
+      REASONIX_SESSION_META_DIR,
+      OMP_SESSION_META_DIR,
+      path.join(CODEX_SESSIONS_DIR, 'session-meta'),
+      OPENCODE_SESSION_META_DIR,
+    ];
+    for (const metaDir of extraMetaDirs) {
+      let metaFiles;
+      try {
+        metaFiles = fs.readdirSync(metaDir).filter(f => f.endsWith('.json'));
+      } catch { continue; }
       for (const mf of metaFiles) {
         try {
           const meta = JSON.parse(fs.readFileSync(path.join(metaDir, mf), 'utf-8'));
@@ -2782,6 +4285,74 @@ app.get('/api/prompts', (req, res) => {
       }
     }
 
+    // Add Reasonix prompts
+    const reasonixProjectsPrompts = getReasonixProjects();
+    const targetReasonixPrompts = projectFilter
+      ? reasonixProjectsPrompts.filter(p => p.projectId === projectFilter)
+      : reasonixProjectsPrompts;
+
+    for (const rp of targetReasonixPrompts) {
+      for (const sess of rp.sessions) {
+        if (sessionFilter && sess.sessionId !== sessionFilter) continue;
+
+        let content;
+        try { content = fs.readFileSync(sess.filePath, 'utf-8'); } catch { continue; }
+
+        for (const obj of collectReasonixMessageObjs(content.split(/\r?\n/))) {
+          if (obj.role === 'user') {
+            const text = String(obj.content || obj.raw_content || '').trim();
+            if (text) {
+              allPrompts.push({
+                projectId: rp.projectId,
+                projectName: rp.projectPath,
+                sessionId: sess.sessionId,
+                sessionName: sess.displayName || sess.sessionId.substring(0, 8),
+                text,
+                timestamp: obj.createdAt ? new Date(obj.createdAt).toISOString() : null,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // Add omp prompts
+    const ompProjectsPrompts = getOmpProjects();
+    const targetOmpPrompts = projectFilter
+      ? ompProjectsPrompts.filter(p => p.projectId === projectFilter)
+      : ompProjectsPrompts;
+
+    for (const op of targetOmpPrompts) {
+      for (const sess of op.sessions) {
+        if (sessionFilter && sess.sessionId !== sessionFilter) continue;
+
+        let content;
+        try { content = fs.readFileSync(sess.filePath, 'utf-8'); } catch { continue; }
+
+        for (const line of content.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          let obj;
+          try { obj = JSON.parse(line); } catch { continue; }
+
+          if (obj.type === 'message' && obj.message && obj.message.role === 'user' && Array.isArray(obj.message.content)) {
+            const text = obj.message.content
+              .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+              .map(b => b.text).join('\n').trim();
+            if (text) {
+              allPrompts.push({
+                projectId: op.projectId,
+                projectName: op.projectPath,
+                sessionId: sess.sessionId,
+                sessionName: sess.displayName || sess.sessionId.substring(0, 8),
+                text,
+                timestamp: obj.timestamp || null,
+              });
+            }
+          }
+        }
+      }
+    }
+
     // Sort globally by timestamp, newest first
     allPrompts.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
 
@@ -2886,6 +4457,24 @@ app.post('/api/open-terminal', (req, res) => {
       }
       projectPath = op.projectPath;
       command = `opencode -s ${sessionId}`;
+    } else if (isReasonixProject(projectId)) {
+      // Reasonix 项目：从缓存中查找项目路径
+      const reasonixProjects = getReasonixProjects();
+      const rp = reasonixProjects.find(p => p.projectId === projectId);
+      if (!rp || !rp.projectPath) {
+        return res.status(404).json({ error: 'Reasonix project not found' });
+      }
+      projectPath = rp.projectPath;
+      command = `reasonix --resume ${sessionId}`;
+    } else if (isOmpProject(projectId)) {
+      // omp 项目：从缓存中查找项目路径
+      const ompProjects = getOmpProjects();
+      const op = ompProjects.find(p => p.projectId === projectId);
+      if (!op || !op.projectPath) {
+        return res.status(404).json({ error: 'OMP project not found' });
+      }
+      projectPath = op.projectPath;
+      command = `omp --resume ${sessionId}`;
     } else {
       // Claude 项目：查找会话文件所在的目录（支持合并项目和 WSL）
       const sessionFile = findSessionFile(projectId, sessionId);
@@ -2967,6 +4556,10 @@ app.get('/api/resume-command', (req, res) => {
       command = `codex resume ${realSessionId}`;
     } else if (isOpenCodeProject(projectId)) {
       command = `opencode -s ${sessionId}`;
+    } else if (isReasonixProject(projectId)) {
+      command = `reasonix --resume ${sessionId}`;
+    } else if (isOmpProject(projectId)) {
+      command = `omp --resume ${sessionId}`;
     } else {
       command = `claude --resume ${sessionId}`;
     }
@@ -3004,6 +4597,22 @@ app.get('/api/projects/:pid/export', async (req, res) => {
         const meta = readOpenCodeSidecarMeta(s.sessionId);
         return !meta.isDeleted;
       }).map(s => s.sessionId);
+    } else if (isReasonixProject(pid)) {
+      const reasonixProjects = getReasonixProjects();
+      const rp = reasonixProjects.find(p => p.projectId === pid);
+      if (!rp) return res.status(404).json({ error: 'Project not found' });
+      sessions = rp.sessions.filter(s => {
+        const meta = extractReasonixSessionMeta(s.filePath, s.sessionId);
+        return meta && meta.messageCount > 0 && !meta.isDeleted;
+      }).map(s => s.sessionId);
+    } else if (isOmpProject(pid)) {
+      const ompProjects = getOmpProjects();
+      const op = ompProjects.find(p => p.projectId === pid);
+      if (!op) return res.status(404).json({ error: 'Project not found' });
+      sessions = op.sessions.filter(s => {
+        const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, s.sessionId);
+        return !sidecar.isDeleted;
+      }).map(s => s.sessionId);
     } else {
       const projectDir = path.join(PROJECTS_DIR, pid);
       if (!fs.existsSync(projectDir)) return res.status(404).json({ error: 'Project not found' });
@@ -3029,6 +4638,10 @@ app.get('/api/projects/:pid/export', async (req, res) => {
           content = buildCodexMarkdown(sid);
         } else if (isOpenCodeProject(pid)) {
           content = buildOpenCodeMarkdown(sid);
+        } else if (isReasonixProject(pid)) {
+          content = buildReasonixMarkdown(sid);
+        } else if (isOmpProject(pid)) {
+          content = buildOmpMarkdown(sid);
         } else {
           content = buildClaudeMarkdown(pid, sid);
         }
@@ -3043,6 +4656,16 @@ app.get('/api/projects/:pid/export', async (req, res) => {
           const data = getOpenCodeSessionMessages(sid);
           if (data) {
             content = JSON.stringify(data, null, 2);
+          }
+        } else if (isReasonixProject(pid)) {
+          const filePath = findReasonixSessionFile(sid);
+          if (filePath && fs.existsSync(filePath)) {
+            content = fs.readFileSync(filePath, 'utf-8');
+          }
+        } else if (isOmpProject(pid)) {
+          const filePath = findOmpSessionFile(sid);
+          if (filePath && fs.existsSync(filePath)) {
+            content = fs.readFileSync(filePath, 'utf-8');
           }
         } else {
           const jsonlPath = path.join(PROJECTS_DIR, pid, `${sid}.jsonl`);
@@ -3189,6 +4812,94 @@ function buildCodexMarkdown(sid) {
   return lines.join('\n');
 }
 
+// 辅助函数：构建 Reasonix 会话的 Markdown
+function buildReasonixMarkdown(sid) {
+  const filePath = findReasonixSessionFile(sid);
+  if (!filePath || !fs.existsSync(filePath)) return null;
+
+  const { messages } = parseReasonixMessages(filePath);
+  const sidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sid);
+  const title = sidecar.customName || sid;
+
+  const lines = [];
+  lines.push('# Session: ' + title);
+  lines.push('---');
+  lines.push('');
+
+  messages.forEach(function (msg) {
+    if (msg.type === 'user') {
+      lines.push('## User');
+      lines.push('');
+      lines.push(msg.text || '');
+      lines.push('');
+    } else if (msg.type === 'assistant') {
+      lines.push('## Assistant');
+      lines.push('');
+      (msg.blocks || []).forEach(function (block) {
+        if (block.type === 'text' && block.text) {
+          lines.push(block.text);
+          lines.push('');
+        } else if (block.type === 'thinking') {
+          lines.push('> *[Thinking]*: ' + (block.thinking || '').substring(0, 200) + '...');
+          lines.push('');
+        } else if (block.type === 'tool_use') {
+          lines.push('> *[Tool: ' + (block.name || 'unknown') + ']*');
+          lines.push('');
+        }
+      });
+    } else if (msg.type === 'tool') {
+      lines.push('> *[Tool: ' + (msg.name || 'tool') + ']*');
+      lines.push('');
+    }
+  });
+
+  return lines.join('\n');
+}
+
+// 辅助函数：构建 omp 会话的 Markdown
+function buildOmpMarkdown(sid) {
+  const filePath = findOmpSessionFile(sid);
+  if (!filePath || !fs.existsSync(filePath)) return null;
+
+  const { messages, customNameFromJsonl } = parseOmpSession(filePath);
+  const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, sid);
+  const title = sidecar.customName || customNameFromJsonl || sid;
+
+  const lines = [];
+  lines.push('# Session: ' + title);
+  lines.push('---');
+  lines.push('');
+
+  messages.forEach(function (msg) {
+    if (msg.type === 'user') {
+      lines.push('## User');
+      lines.push('');
+      lines.push(msg.text || '');
+      lines.push('');
+    } else if (msg.type === 'assistant') {
+      lines.push('## Assistant');
+      lines.push('');
+      (msg.blocks || []).forEach(function (block) {
+        if (block.type === 'text' && block.text) {
+          lines.push(block.text);
+          lines.push('');
+        } else if (block.type === 'thinking') {
+          lines.push('> *[Thinking]*: ' + (block.thinking || '').substring(0, 200) + '...');
+          lines.push('');
+        } else if (block.type === 'tool_use') {
+          lines.push('> *[Tool: ' + (block.name || 'unknown') + ']*');
+          lines.push('');
+        }
+      });
+    } else if (msg.type === 'tool') {
+      lines.push('> *[Tool: ' + (msg.name || 'tool') + ']*');
+      lines.push('');
+    }
+  });
+
+  return lines.join('\n');
+}
+
 // ===========================================================================
 // Start server
 // ===========================================================================
@@ -3200,6 +4911,12 @@ app.listen(PORT, () => {
   }
   if (fs.existsSync(OPENCODE_DB_PATH)) {
     console.log(`Reading OpenCode data from: ${OPENCODE_DB_PATH}`);
+  }
+  if (fs.existsSync(REASONIX_DIR)) {
+    console.log(`Reading Reasonix data from: ${REASONIX_DIR}`);
+  }
+  if (fs.existsSync(OMP_SESSIONS_DIR)) {
+    console.log(`Reading OMP data from: ${OMP_SESSIONS_DIR}`);
   }
   // 初始化合并项目 ID 映射
   getMergedProjects();
