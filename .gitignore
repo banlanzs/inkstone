@@ -39,3 +39,18 @@ reference/
 .reasonix
 # Build-time native modules (generated via npm run vendor:native)
 vendor/
+# Reasonix project memory (agent-generated local state)
+MEMORY.md
+
+# Backup / patch leftovers
+*.bak
+*.orig
+*.rej
+*.tmp
+*.temp
+
+# Test coverage / build caches
+coverage/
+.pkg-cache/
+.eslintcache
+*.tsbuildinfo
