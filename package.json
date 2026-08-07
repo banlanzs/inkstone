@@ -1,7 +1,7 @@
 {
   "name": "inkstone",
-  "version": "1.4.1",
-  "description": "Browse and manage conversation history from Claude Code, Codex CLI, and OpenCode",
+  "version": "0.0.1",
+  "description": "Browse and manage conversation history from Claude Code, Codex CLI, OpenCode, Reasonix, and Oh My PI (omp)",
   "main": "server.js",
   "bin": {
     "inkstone": "./bin/cli.js"
