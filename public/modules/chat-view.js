@@ -186,7 +186,12 @@ window.ChatView = (function () {
 
       } else if (p.type === 'agent_message') {
         var msgText = typeof p.message === 'string' ? p.message : JSON.stringify(p.message);
-        _messages.push({ type: 'assistant', model: currentModel, timestamp: ts });
+        _messages.push({
+          type: 'assistant',
+          model: currentModel,
+          timestamp: ts,
+          blocks: [{ type: 'text', text: msgText }],
+        });
         var div = document.createElement('div');
         div.className = 'message-turn';
         div.dataset.role = 'assistant';
@@ -267,7 +272,13 @@ window.ChatView = (function () {
       var text = codexContentToText(p.content);
       if (!text || !text.trim()) return;
       var isUser = p.role === 'user';
-      _messages.push({ type: isUser ? 'user' : 'assistant', model: currentModel, timestamp: ts });
+      _messages.push({
+        type: isUser ? 'user' : 'assistant',
+        model: currentModel,
+        timestamp: ts,
+        text: isUser ? text : undefined,
+        blocks: isUser ? undefined : [{ type: 'text', text: text }],
+      });
       var div = document.createElement('div');
       div.className = 'message-turn';
       div.dataset.role = isUser ? 'user' : 'assistant';
@@ -401,14 +412,17 @@ window.ChatView = (function () {
 
       // Accumulate text parts for copy (user + assistant; no reasoning/tool)
       var textForCopy = '';
+      var exportBlocks = [];
       var bodyHtml = '<div class="turn-body ' + (isUser ? 'user-body' : 'assistant-body') + '">';
 
       (msg.parts || []).forEach(function (part) {
         if (part.type === 'text' && part.text) {
           bodyHtml += renderMarkdown(part.text);
           textForCopy += part.text;
+          exportBlocks.push({ type: 'text', text: part.text });
         } else if (part.type === 'reasoning' && part.text) {
           var preview = part.text.substring(0, 100).replace(/\n/g, ' ');
+          exportBlocks.push({ type: 'thinking', text: part.text });
           bodyHtml += '<div class="thinking-block">' +
             '<div class="thinking-toggle">' +
               '<span class="arrow">&#9654;</span>' +
@@ -419,6 +433,7 @@ window.ChatView = (function () {
         } else if (part.type === 'tool' && part.tool) {
           var toolInput = part.state && part.state.input ? JSON.stringify(part.state.input, null, 2) : '';
           var toolStatus = part.state && part.state.status ? part.state.status : '';
+          exportBlocks.push({ type: 'tool_use', name: part.tool, input: (part.state && part.state.input) || {} });
           bodyHtml += '<div class="tool-block">' +
             '<div class="tool-toggle">' +
               '<span class="arrow">&#9654;</span>' +
@@ -468,6 +483,14 @@ window.ChatView = (function () {
       }
 
       messagesContainer.appendChild(div);
+
+      // Populate export data (_messages) so Markdown/JSON export has real content
+      var timestamp = msg.time && msg.time.created ? new Date(msg.time.created).toISOString() : null;
+      if (isUser) {
+        _messages.push({ type: 'user', text: textForCopy, timestamp: timestamp });
+      } else {
+        _messages.push({ type: 'assistant', model: modelStr || 'assistant', timestamp: timestamp, blocks: exportBlocks });
+      }
     });
 
     bindToggleEvents(messagesContainer);
