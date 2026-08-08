@@ -922,6 +922,12 @@ mark.chat-search-match.chat-search-active {
   box-shadow: 0 1px 4px rgba(42, 26, 62, 0.5);
 }
 
+.message-role.tool {
+  background: linear-gradient(135deg, #1a3a2e, #1e5a3a);
+  color: #79d4a0;
+  box-shadow: 0 1px 4px rgba(26, 58, 46, 0.5);
+}
+
 .message-time {
   color: var(--text-muted);
   font-size: 12px;
@@ -2126,6 +2132,12 @@ canvas#tokenChart {
   background: linear-gradient(135deg, #f5f0ff, #e8d5ff);
   color: #6639a6;
   box-shadow: 0 1px 4px rgba(130, 80, 223, 0.15);
+}
+
+[data-theme="light"] .message-role.tool {
+  background: linear-gradient(135deg, #e6f7ec, #c8f5d0);
+  color: #1a7f37;
+  box-shadow: 0 1px 4px rgba(26, 127, 55, 0.15);
 }
 
 [data-theme="light"] .thinking-toggle:hover {

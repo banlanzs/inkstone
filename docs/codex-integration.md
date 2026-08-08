@@ -22,7 +22,7 @@ Inkstone 读取 OpenAI Codex CLI 的本地 JSONL 会话日志，与 Claude Code 
 | `event_msg` | `agent_reasoning` | 思考过程（`text` 字段） |
 | `event_msg` | `token_count` | Token 用量（`info.total_token_usage`） |
 | `turn_context` | — | 轮次上下文：`cwd`、`model`、`effort` |
-| `response_item` | — | 原始消息，与 event_msg 可能重复，当前忽略 |
+| `response_item` | — | 原始消息，透传到前端渲染（现代格式主要内容载体） |
 
 ## 会话与项目标识
 
@@ -60,5 +60,5 @@ Inkstone 读取 OpenAI Codex CLI 的本地 JSONL 会话日志，与 Claude Code 
 ## 已知限制
 
 - Codex 不记录 `gitBranch`（分支筛选不适用）与文件变更（Diff 视图无效）
-- `response_item` 行被忽略（避免与 `event_msg` 重复计数）
+- `response_item` 行透传到前端（现代格式主要内容载体；`event_msg.user_message`/`agent_message` 在 `response_item` 存在时被跳过，避免重复计数）
 - sidecar 已支持：`~/.codex/sessions/session-meta/{sessionId}.json`（重命名 / 标签 / 收藏）；`~/.codex` 不存在时相关功能静默降级，不影响其他数据源

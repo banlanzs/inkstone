@@ -11,7 +11,11 @@ const CLAUDE_DIR = path.join(os.homedir(), '.claude');
 const PROJECTS_DIR = path.join(CLAUDE_DIR, 'projects');
 const CODEX_DIR = path.join(os.homedir(), '.codex');
 const CODEX_SESSIONS_DIR = path.join(CODEX_DIR, 'sessions');
+const CODEX_ARCHIVED_SESSIONS_DIR = path.join(CODEX_DIR, 'archived_sessions');
 const CODEX_INDEX_PATH = path.join(CODEX_DIR, 'session_index.jsonl');
+// Codex rollout 文件名形如 rollout-<timestamp>-<uuid>.jsonl，其中时间戳段
+// 可能含多个连字符（如 2026-01-08T19-39-36），需用 UUID 正则精确提取会话 ID。
+const CODEX_UUID_RE = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
 const GEMINI_DIR = path.join(os.homedir(), '.gemini');
 const GEMINI_TMP_DIR = path.join(GEMINI_DIR, 'tmp');
 const GEMINI_PROJECTS_PATH = path.join(GEMINI_DIR, 'projects.json');
@@ -751,16 +755,15 @@ function findCodexJsonlFiles(dir) {
 }
 
 /**
- * Extract session ID (UUID) from a Codex filename like rollout-1234567890-abcd-efgh.jsonl.
- * The UUID is everything after the second hyphen-separated segment (timestamp).
+ * Extract session ID (UUID) from a Codex rollout filename.
+ * Filenames look like rollout-<timestamp>-<uuid>.jsonl, where the timestamp
+ * segment itself contains hyphens (e.g. 2026-01-08T19-39-36), so we locate the
+ * UUID directly rather than splitting on the 'rollout-' prefix.
  */
 function codexSessionIdFromPath(filePath) {
   const base = path.basename(filePath, '.jsonl');
-  // Format: rollout-<timestamp>-<uuid>
-  // The UUID part may itself contain hyphens, so we split on 'rollout-' prefix
-  // and then strip the timestamp portion
-  const match = base.match(/^rollout-\d+-(.+)$/);
-  return match ? match[1] : base;
+  const match = base.match(CODEX_UUID_RE);
+  return match ? match[0] : base;
 }
 
 /**
@@ -794,6 +797,7 @@ function readCodexSessionHead(filePath) {
     let cwd = null;
     let model = null;
     let cliVersion = null;
+    let isSubagent = false;
 
     for (const line of lines) {
       if (!line.trim()) continue;
@@ -809,7 +813,7 @@ function readCodexSessionHead(filePath) {
           let inString = false;
           let escape = false;
           let jsonEnd = -1;
-          
+
           for (let i = 0; i < line.length; i++) {
             const ch = line[i];
             if (escape) { escape = false; continue; }
@@ -822,7 +826,7 @@ function readCodexSessionHead(filePath) {
               if (depth === 0) { jsonEnd = i + 1; break; }
             }
           }
-          
+
           if (jsonEnd > 0) {
             obj = JSON.parse(line.substring(0, jsonEnd));
           } else {
@@ -838,6 +842,13 @@ function readCodexSessionHead(filePath) {
         cwd = obj.payload.cwd || cwd;
         model = obj.payload.model || model;
         cliVersion = obj.payload.cli_version || cliVersion;
+        // Detect subagent sessions (guardian/delegated — internal traces, not
+        // user conversations) so they can be filtered out at the list level.
+        const src = obj.payload.source;
+        if (src && typeof src === 'object' && src.subagent) {
+          isSubagent = true;
+          break;
+        }
       } else if (obj.type === 'turn_context' && obj.payload) {
         model =
           obj.payload.model ||
@@ -850,7 +861,7 @@ function readCodexSessionHead(filePath) {
       if (cwd && model && cliVersion) break;
     }
 
-    const head = { id, cwd, model, cli_version: cliVersion };
+    const head = { id, cwd, model, cli_version: cliVersion, isSubagent };
     sessionCache.set(cacheKey, { mtime: stat.mtimeMs, data: head });
     return head;
   } catch { /* ignore */ }
@@ -861,36 +872,50 @@ function readCodexSessionHead(filePath) {
  * List Codex sessions grouped by cwd (project).
  * Returns an array of { projectId, projectPath, sessions[] }.
  * Each session: { sessionId, filePath, displayName, modified, ... }
+ *
+ * Scans both the active `sessions/` and the `archived_sessions/` roots. A
+ * session can exist in both (the archived copy is older); the active copy wins.
  */
 function listCodexProjects() {
-  if (!fs.existsSync(CODEX_SESSIONS_DIR)) return [];
+  const roots = [CODEX_SESSIONS_DIR, CODEX_ARCHIVED_SESSIONS_DIR];
+  const exists = roots.filter((root) => fs.existsSync(root));
+  if (exists.length === 0) return [];
 
   const indexMap = readCodexSessionIndex();
-  const files = findCodexJsonlFiles(CODEX_SESSIONS_DIR);
   const projectMap = new Map(); // cwd -> { sessions[] }
+  const seenSessionIds = new Set(); // prefer active copy over archived
 
-  for (const filePath of files) {
-    const sessionId = codexSessionIdFromPath(filePath);
-    const head = readCodexSessionHead(filePath);
-    const cwd = (head && head.cwd) || 'unknown';
+  for (const root of exists) {
+    const files = findCodexJsonlFiles(root);
+    for (const filePath of files) {
+      const head = readCodexSessionHead(filePath);
+      if (!head || head.isSubagent) continue; // skip internal subagent traces
+      // Prefer the authoritative session id from session_meta; fall back to the
+      // UUID parsed from the rollout filename.
+      const sessionId = head.id || codexSessionIdFromPath(filePath);
+      if (seenSessionIds.has(sessionId)) continue; // active copy already listed
+      seenSessionIds.add(sessionId);
 
-    let stat;
-    try { stat = fs.statSync(filePath); } catch { continue; }
+      const cwd = head.cwd || 'unknown';
 
-    const indexEntry = indexMap.get(sessionId) || {};
-    const displayName = indexEntry.thread_name || null;
-    const modified = indexEntry.updated_at || stat.mtime.toISOString();
+      let stat;
+      try { stat = fs.statSync(filePath); } catch { continue; }
 
-    if (!projectMap.has(cwd)) {
-      projectMap.set(cwd, []);
+      const indexEntry = indexMap.get(sessionId) || {};
+      const displayName = indexEntry.thread_name || null;
+      const modified = indexEntry.updated_at || stat.mtime.toISOString();
+
+      if (!projectMap.has(cwd)) {
+        projectMap.set(cwd, []);
+      }
+      projectMap.get(cwd).push({
+        sessionId,
+        filePath,
+        displayName,
+        modified,
+        model: head ? head.model : null,
+      });
     }
-    projectMap.get(cwd).push({
-      sessionId,
-      filePath,
-      displayName,
-      modified,
-      model: head ? head.model : null,
-    });
   }
 
   const projects = [];
@@ -946,6 +971,7 @@ function extractCodexSessionMeta(filePath, sessionId, displayName) {
     const content = fs.readFileSync(filePath, 'utf-8');
     const lines = content.split(/\r?\n/);
 
+    let isSubagent = false;
     let firstPrompt = null;
     let created = null;
     let modified = null;
@@ -964,7 +990,7 @@ function extractCodexSessionMeta(filePath, sessionId, displayName) {
           let inString = false;
           let escape = false;
           let jsonEnd = -1;
-          
+
           for (let i = 0; i < line.length; i++) {
             const ch = line[i];
             if (escape) { escape = false; continue; }
@@ -977,7 +1003,7 @@ function extractCodexSessionMeta(filePath, sessionId, displayName) {
               if (depth === 0) { jsonEnd = i + 1; break; }
             }
           }
-          
+
           if (jsonEnd > 0) {
             obj = JSON.parse(line.substring(0, jsonEnd));
           } else {
@@ -989,6 +1015,14 @@ function extractCodexSessionMeta(filePath, sessionId, displayName) {
       }
 
       if (obj.type === 'session_meta' && obj.payload) {
+        // Skip subagent (guardian/delegated) sessions — they are internal
+        // review traces, not user conversations. Forks (parent_thread_id)
+        // remain valid user sessions.
+        const src = obj.payload.source;
+        if (src && typeof src === 'object' && src.subagent) {
+          isSubagent = true;
+          break;
+        }
         model = obj.payload.model || model;
         continue;
       }
@@ -1002,24 +1036,40 @@ function extractCodexSessionMeta(filePath, sessionId, displayName) {
           model;
       }
 
-      if (obj.type === 'event_msg' && obj.payload) {
+      if (obj.type === 'response_item' && obj.payload) {
         const p = obj.payload;
-        // Track timestamps from event_msg
         if (obj.timestamp) {
           if (!created || obj.timestamp < created) created = obj.timestamp;
           if (!modified || obj.timestamp > modified) modified = obj.timestamp;
         }
-
-        if (p.type === 'user_message') {
-          messageCount++;
-          if (!firstPrompt && p.message) {
-            firstPrompt = typeof p.message === 'string' ? p.message : JSON.stringify(p.message);
+        // Authenticated message content (content is an array of blocks with
+        // input_text / output_text); harness-injected prompts (AGENTS.md,
+        // environment context, user instructions) are not typed by the user.
+        if (p.type === 'message') {
+          if (p.role === 'user') {
+            messageCount++;
+            const text = extractCodexMessageText(p.content);
+            if (!firstPrompt && text && !isCodexHarnessInjectedPrompt(text)) {
+              firstPrompt = text;
+            }
+          } else if (p.role === 'assistant') {
+            messageCount++;
           }
-        } else if (p.type === 'agent_message') {
+        }
+      } else if (obj.type === 'event_msg' && obj.payload) {
+        const p = obj.payload;
+        // Fallback for old rollout formats that only log event_msg.
+        if (obj.timestamp) {
+          if (!created || obj.timestamp < created) created = obj.timestamp;
+          if (!modified || obj.timestamp > modified) modified = obj.timestamp;
+        }
+        if (p.type === 'user_message' || p.type === 'agent_message') {
           messageCount++;
         }
       }
     }
+
+    if (isSubagent) return null;
 
     // Fallback timestamps from file stat
     if (!created) created = stat.birthtime.toISOString();
@@ -1051,6 +1101,33 @@ function extractCodexSessionMeta(filePath, sessionId, displayName) {
 }
 
 /**
+ * Extract concatenated text from a Codex response_item message content array.
+ * Content blocks are { type: 'input_text'|'output_text', text } objects.
+ */
+function extractCodexMessageText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((block) => block && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
+    .trim();
+}
+
+/**
+ * Detect Codex harness-injected user prompts that are not typed by the user:
+ * AGENTS.md instruction blocks, <environment_context>, and <user_instructions>.
+ */
+function isCodexHarnessInjectedPrompt(text) {
+  return (
+    text.startsWith('# AGENTS.md instructions') ||
+    text.startsWith('<environment_context>') ||
+    text.startsWith('<user_instructions>') ||
+    text.startsWith('<skills_instructions>')
+  );
+}
+
+/**
  * Parse messages from a Codex JSONL file into the internal format.
  */
 /**
@@ -1064,6 +1141,22 @@ function parseCodexMessages(filePath) {
   const rawEvents = [];
   let sessionMeta = null;
 
+  // Detect the modern rollout format: response_item rows carry the canonical
+  // message stream. In that format the event_msg user_message/agent_message/
+  // agent_reasoning rows are UI duplicates of the response_item content and
+  // would double-render, so they are skipped (matches cc-switch & Codex docs).
+  let hasResponseItem = false;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    try {
+      const probe = JSON.parse(line);
+      if (probe.type === 'response_item' && probe.payload && probe.payload.type === 'message') {
+        hasResponseItem = true;
+        break;
+      }
+    } catch { /* bad line */ }
+  }
+
   for (const line of lines) {
     if (!line.trim()) continue;
     let obj;
@@ -1074,8 +1167,21 @@ function parseCodexMessages(filePath) {
       continue;
     }
 
-    // Pass through all event_msg and turn_context as-is
-    if (obj.type === 'event_msg' || obj.type === 'turn_context') {
+    if (obj.type === 'response_item') {
+      rawEvents.push(obj);
+      continue;
+    }
+
+    if (obj.type === 'turn_context') {
+      rawEvents.push(obj);
+      continue;
+    }
+
+    if (obj.type === 'event_msg' && obj.payload) {
+      const pt = obj.payload.type;
+      if (hasResponseItem && (pt === 'user_message' || pt === 'agent_message' || pt === 'agent_reasoning')) {
+        continue; // duplicated UI view of response_item content in modern format
+      }
       rawEvents.push(obj);
     }
   }
@@ -2873,6 +2979,11 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
       // Transparent passthrough — no format conversion
       const { source, sessionMeta, rawEvents } = parseCodexMessages(codexFile);
 
+      // Subagent sessions are filtered out of the list; guard the detail route too.
+      if (sessionMeta && sessionMeta.source && typeof sessionMeta.source === 'object' && sessionMeta.source.subagent) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+
       const sidecar = readSidecarMeta(CODEX_SESSIONS_DIR, sid);
       return res.json({
         source,
@@ -2881,7 +2992,10 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
         customName: sidecar.customName || null,
         tags: sidecar.tags || [],
         isFavorite: sidecar.isFavorite || false,
-        totalMessages: rawEvents.filter(e => e.type === 'event_msg' && e.payload && (e.payload.type === 'user_message' || e.payload.type === 'agent_message')).length,
+        totalMessages: rawEvents.filter(e =>
+          (e.type === 'response_item' && e.payload && e.payload.type === 'message') ||
+          (e.type === 'event_msg' && e.payload && (e.payload.type === 'user_message' || e.payload.type === 'agent_message'))
+        ).length,
         page: 1,
         totalPages: 1,
       });
@@ -3364,13 +3478,17 @@ app.get('/api/search', (req, res) => {
             let obj;
             try { obj = JSON.parse(line); } catch { continue; }
 
-            if (obj.type !== 'event_msg' || !obj.payload) continue;
+            if (!obj.payload) continue;
             const p = obj.payload;
             let searchText = null;
 
-            if (p.type === 'user_message' && p.message) {
-              searchText = typeof p.message === 'string' ? p.message : JSON.stringify(p.message);
-            } else if (p.type === 'agent_message' && p.message) {
+            if (obj.type === 'response_item' && p.type === 'message') {
+              // Modern format: message content is an array of text blocks.
+              const isSystemRole = p.role === 'developer' || p.role === 'system';
+              if (!isSystemRole) {
+                searchText = extractCodexMessageText(p.content);
+              }
+            } else if (obj.type === 'event_msg' && (p.type === 'user_message' || p.type === 'agent_message') && p.message) {
               searchText = typeof p.message === 'string' ? p.message : JSON.stringify(p.message);
             }
 
@@ -3665,7 +3783,13 @@ app.get('/api/stats', (req, res) => {
           let obj;
           try { obj = JSON.parse(line); } catch { continue; }
 
-          if (obj.type === 'event_msg' && obj.payload) {
+          if (obj.type === 'response_item' && obj.payload) {
+            const p = obj.payload;
+            if (p.type === 'message' && (p.role === 'user' || p.role === 'assistant')) {
+              totalMessages++;
+              sessionHasMessages = true;
+            }
+          } else if (obj.type === 'event_msg' && obj.payload) {
             const p = obj.payload;
             if (p.type === 'user_message' || p.type === 'agent_message') {
               totalMessages++;
@@ -4266,20 +4390,28 @@ app.get('/api/prompts', (req, res) => {
           let obj;
           try { obj = JSON.parse(line); } catch { continue; }
 
-          if (obj.type === 'event_msg' && obj.payload && obj.payload.type === 'user_message') {
-            const text = typeof obj.payload.message === 'string'
+          // Support both the modern response_item.message format and the legacy
+          // event_msg.user_message format. Skip harness-injected prompts.
+          let promptText = null;
+          let promptTs = null;
+          if (obj.type === 'response_item' && obj.payload && obj.payload.type === 'message' && obj.payload.role === 'user') {
+            promptText = extractCodexMessageText(obj.payload.content);
+            promptTs = obj.timestamp || null;
+          } else if (obj.type === 'event_msg' && obj.payload && obj.payload.type === 'user_message') {
+            promptText = typeof obj.payload.message === 'string'
               ? obj.payload.message
               : JSON.stringify(obj.payload.message);
-            if (text) {
-              allPrompts.push({
-                projectId: cp.projectId,
-                projectName: cp.projectPath,
-                sessionId: sess.sessionId,
-                sessionName: sess.displayName || sess.sessionId.substring(0, 8),
-                text,
-                timestamp: obj.timestamp || null,
-              });
-            }
+            promptTs = obj.timestamp || null;
+          }
+          if (promptText && !isCodexHarnessInjectedPrompt(promptText)) {
+            allPrompts.push({
+              projectId: cp.projectId,
+              projectName: cp.projectPath,
+              sessionId: sess.sessionId,
+              sessionName: sess.displayName || sess.sessionId.substring(0, 8),
+              text: promptText,
+              timestamp: promptTs,
+            });
           }
         }
       }
@@ -4724,7 +4856,7 @@ function buildClaudeMarkdown(pid, sid) {
             lines.push(block.text || '');
             lines.push('');
           } else if (block.type === 'thinking') {
-            lines.push('> *[Thinking]*: ' + (block.text || '').substring(0, 200) + '...');
+            lines.push('> *[Thinking]*: ' + (block.thinking || block.text || '').substring(0, 200) + '...');
             lines.push('');
           } else if (block.type === 'tool_use') {
             lines.push('> *[Tool: ' + (block.name || 'unknown') + ']*');
@@ -4782,34 +4914,67 @@ function buildCodexMarkdown(sid) {
   const filePath = findCodexSessionFile(sid);
   if (!filePath || !fs.existsSync(filePath)) return null;
 
-  const content = fs.readFileSync(filePath, 'utf-8');
+  // Reuse the same passthrough/dedup logic as the detail view so export matches
+  // what is displayed (modern response_item format + legacy event_msg).
+  const { rawEvents } = parseCodexMessages(filePath);
   const lines = [];
   lines.push('# Session: ' + sid);
   lines.push('---');
   lines.push('');
 
-  content.split(/\r?\n/).forEach(function (line) {
-    if (!line.trim()) return;
-    try {
-      const obj = JSON.parse(line);
-      if (obj.type === 'event_msg' && obj.payload) {
-        var p = obj.payload;
-        if (p.type === 'user_message') {
-          lines.push('## User');
-          lines.push('');
-          lines.push(typeof p.message === 'string' ? p.message : JSON.stringify(p.message));
-          lines.push('');
-        } else if (p.type === 'agent_message') {
-          lines.push('## Assistant');
-          lines.push('');
-          lines.push(typeof p.message === 'string' ? p.message : JSON.stringify(p.message));
+  rawEvents.forEach(function (evt) {
+    if (!evt.payload) return;
+    var p = evt.payload;
+
+    if (evt.type === 'response_item') {
+      if (p.type === 'message') {
+        var roleLabel = p.role === 'user' ? 'User' : 'Assistant';
+        lines.push('## ' + roleLabel);
+        lines.push('');
+        lines.push(extractCodexMessageText(p.content) || '');
+        lines.push('');
+      } else if (p.type === 'reasoning') {
+        var summary = extractCodexReasoningSummary(p.summary);
+        if (summary) {
+          lines.push('> *[Thinking]*: ' + summary.substring(0, 200) + '...');
           lines.push('');
         }
+      } else if (p.type === 'function_call' || p.type === 'custom_tool_call') {
+        lines.push('> *[Tool: ' + (p.name || 'unknown') + ']*');
+        lines.push('');
       }
-    } catch { /* ignore */ }
+    } else if (evt.type === 'event_msg') {
+      if (p.type === 'user_message') {
+        lines.push('## User');
+        lines.push('');
+        lines.push(typeof p.message === 'string' ? p.message : JSON.stringify(p.message));
+        lines.push('');
+      } else if (p.type === 'agent_message') {
+        lines.push('## Assistant');
+        lines.push('');
+        lines.push(typeof p.message === 'string' ? p.message : JSON.stringify(p.message));
+        lines.push('');
+      }
+    }
   });
 
   return lines.join('\n');
+}
+
+/**
+ * Extract Codex reasoning summary preview text. Modern Codex stores the
+ * summary as an array of { type:'summary_text', text } blocks.
+ */
+function extractCodexReasoningSummary(summary) {
+  if (Array.isArray(summary)) {
+    return summary
+      .filter((s) => s && typeof s.text === 'string')
+      .map((s) => s.text)
+      .join('\n')
+      .trim();
+  }
+  if (typeof summary === 'string') return summary.trim();
+  return '';
 }
 
 // 辅助函数：构建 Reasonix 会话的 Markdown

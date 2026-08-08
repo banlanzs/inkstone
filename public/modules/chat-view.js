@@ -150,9 +150,16 @@ window.ChatView = (function () {
         currentModel = evt.payload.model;
       }
 
-      if (evt.type !== 'event_msg' || !evt.payload) return;
       var p = evt.payload;
       var ts = evt.timestamp || null;
+      if (!p) return;
+
+      // Modern rollout format: response_item is the canonical content stream.
+      if (evt.type === 'response_item') {
+        renderCodexResponseItem(p, ts, currentModel);
+        return;
+      }
+      if (evt.type !== 'event_msg') return;
 
       if (p.type === 'user_message') {
         var text = typeof p.message === 'string' ? p.message : JSON.stringify(p.message);
@@ -249,6 +256,124 @@ window.ChatView = (function () {
       chatMessages.scrollTop = 0;
       updateScrollButtons();
     }
+  }
+
+  /**
+   * Render a single Codex response_item payload (modern rollout format).
+   * Handles message / reasoning / function_call / function_call_output.
+   */
+  function renderCodexResponseItem(p, ts, currentModel) {
+    if (p.type === 'message') {
+      var text = codexContentToText(p.content);
+      if (!text || !text.trim()) return;
+      var isUser = p.role === 'user';
+      _messages.push({ type: isUser ? 'user' : 'assistant', model: currentModel, timestamp: ts });
+      var div = document.createElement('div');
+      div.className = 'message-turn';
+      div.dataset.role = isUser ? 'user' : 'assistant';
+      var timeStr = ts ? formatTime(ts) : '';
+      var bodyClass = isUser ? 'user-body' : 'assistant-body';
+      div.innerHTML =
+        '<div class="turn-header">' +
+          '<span class="message-role ' + (isUser ? 'user' : 'assistant') + '">' +
+            escapeHtml(isUser ? 'User' : currentModel) + '</span>' +
+          '<span class="message-time">' + escapeHtml(timeStr) + '</span>' +
+          (text && text.trim() ? COPY_BTN_HTML : '') +
+        '</div>' +
+        '<div class="turn-body ' + bodyClass + '">' + renderMarkdown(text) + '</div>';
+      if (text && text.trim()) {
+        var copyBtn = div.querySelector('.btn-copy-msg');
+        if (copyBtn) {
+          (function (t) {
+            copyBtn.addEventListener('click', function () { copyToClipboard(t); });
+          })(text);
+        }
+      }
+      messagesContainer.appendChild(div);
+
+    } else if (p.type === 'reasoning') {
+      // summary holds a short preview; full text may be encrypted_content.
+      // summary is an array of { type:'summary_text', text } blocks.
+      var reasonText = '';
+      if (Array.isArray(p.summary)) {
+        reasonText = p.summary
+          .filter(function (s) { return s && typeof s.text === 'string'; })
+          .map(function (s) { return s.text; })
+          .join('\n')
+          .trim();
+      } else if (typeof p.summary === 'string') {
+        reasonText = p.summary.trim();
+      }
+      if (!reasonText) return;
+      var div = document.createElement('div');
+      div.className = 'message-turn';
+      div.dataset.role = 'assistant';
+      var timeStr = ts ? formatTime(ts) : '';
+      var preview = reasonText.substring(0, 100).replace(/\n/g, ' ');
+      div.innerHTML =
+        '<div class="turn-header">' +
+          '<span class="message-role assistant">' + escapeHtml(currentModel) + '</span>' +
+          '<span class="message-time">' + escapeHtml(timeStr) + '</span>' +
+        '</div>' +
+        '<div class="turn-body assistant-body">' +
+          '<div class="thinking-block">' +
+            '<div class="thinking-toggle">' +
+              '<span class="arrow">&#9654;</span>' +
+              '<span>Reasoning: ' + escapeHtml(preview) + (reasonText.length > 100 ? '...' : '') + '</span>' +
+            '</div>' +
+            '<div class="thinking-content">' + escapeHtml(reasonText) + '</div>' +
+          '</div>' +
+        '</div>';
+      messagesContainer.appendChild(div);
+
+    } else if (p.type === 'function_call' || p.type === 'custom_tool_call') {
+      var toolName = p.name || 'tool';
+      var toolArgs = typeof p.arguments === 'string'
+        ? p.arguments
+        : (p.arguments ? JSON.stringify(p.arguments, null, 2) : '');
+      appendCodexToolBlock(toolName, toolArgs, ts);
+
+    } else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
+      var output = typeof p.output === 'string'
+        ? p.output
+        : (p.output ? JSON.stringify(p.output, null, 2) : '');
+      if (!output || !output.trim()) return;
+      appendCodexToolBlock('tool output', output, ts);
+    }
+  }
+
+  /** Concatenate text from Codex message content blocks ({type,text}[]). */
+  function codexContentToText(content) {
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return '';
+    return content
+      .filter(function (b) { return b && typeof b.text === 'string'; })
+      .map(function (b) { return b.text; })
+      .join('\n')
+      .trim();
+  }
+
+  /** Append a collapsible tool block for Codex tool calls / outputs. */
+  function appendCodexToolBlock(name, content, ts) {
+    var timeStr = ts ? formatTime(ts) : '';
+    var div = document.createElement('div');
+    div.className = 'message-turn';
+    div.dataset.role = 'tool';
+    div.innerHTML =
+      '<div class="turn-header">' +
+        '<span class="message-role tool">' + escapeHtml(name) + '</span>' +
+        '<span class="message-time">' + escapeHtml(timeStr) + '</span>' +
+      '</div>' +
+      '<div class="turn-body assistant-body">' +
+        '<div class="tool-block">' +
+          '<div class="tool-toggle">' +
+            '<span class="arrow">&#9654;</span>' +
+            '<span>Tool: ' + escapeHtml(name) + '</span>' +
+          '</div>' +
+          '<div class="tool-content"><pre>' + escapeHtml(content) + '</pre></div>' +
+        '</div>' +
+      '</div>';
+    messagesContainer.appendChild(div);
   }
 
   /**
