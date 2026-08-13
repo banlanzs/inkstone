@@ -186,7 +186,7 @@ window.Search = (function () {
       var pId = result.projectId;
       var sId = result.sessionId;
       // Infer source from projectId prefix
-      var source = pId && pId.startsWith('codex:') ? 'codex' : pId && pId.startsWith('opencode:') ? 'opencode' : 'claude';
+      var source = pId && pId.startsWith('codex:') ? 'codex' : pId && pId.startsWith('opencode:') ? 'opencode' : pId && pId.startsWith('dsh:') ? 'dsh' : 'claude';
       item.addEventListener('click', function () {
         close();
         if (window.App && window.App.state) {

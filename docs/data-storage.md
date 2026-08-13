@@ -17,6 +17,7 @@ Inkstone 不使用数据库，直接读写文件系统，数据分为三层：
 | OpenCode | OpenCode 的 SQLite 数据库 | SQLite |
 | Reasonix | `%APPDATA%\reasonix`（Windows）/ `~/.reasonix`（macOS/Linux） | JSONL + sidecar |
 | OMP | `~/.omp/agent/sessions/{cwd编码}/{时间戳}-{uuidv7}.jsonl` | JSONL |
+| DSH | `~/.dsh/sessions/{projectKey}/{会话id}/session.jsonl.zstd` | zstd 压缩 JSONL |
 
 ### Claude Code
 

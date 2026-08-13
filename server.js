@@ -38,6 +38,11 @@ const OMP_SESSION_META_DIR = path.join(OMP_SESSIONS_DIR, 'session-meta');
 const PI_DIR = path.join(os.homedir(), '.pi');
 const PI_SESSIONS_DIR = path.join(PI_DIR, 'agent', 'sessions');
 const PI_SESSION_META_DIR = path.join(PI_SESSIONS_DIR, 'session-meta');
+// DeepSeek Harness (dsh): 会话存储在 ~/.dsh/sessions/<projectKey>/<sessionId>/session.jsonl.zstd
+// （zstd 解码依赖 Node >= 22.2 的 node:zlib；旧版本下该数据源自动停用）
+const DSH_DIR = path.join(os.homedir(), '.dsh');
+const DSH_SESSIONS_DIR = path.join(DSH_DIR, 'sessions');
+const DSH_SESSION_META_DIR = path.join(DSH_SESSIONS_DIR, 'session-meta');
 const INKSTONE_CACHE_DIR = path.join(os.homedir(), '.inkstone');
 const WSL_PROJECTS_CACHE_PATH = path.join(INKSTONE_CACHE_DIR, 'wsl-projects.json');
 const SESSION_META_CACHE_PATH = path.join(INKSTONE_CACHE_DIR, 'session-meta-cache.json');
@@ -67,7 +72,7 @@ function loadSessionMetaCache() {
       for (const key of Object.keys(parsed)) {
         const value = parsed[key];
         // omp/pi 持久化时剥离了 entries（完整消息），加载后缺失需重新解析
-        if ((key.startsWith('omp:') || key.startsWith('pi:')) && value && value.data && !value.data.entries) {
+        if ((key.startsWith('omp:') || key.startsWith('pi:') || key.startsWith('dsh:')) && value && value.data && !value.data.entries) {
           continue;
         }
         // 绕过拦截器，避免恢复 1178 个条目时触发 1178 次 scheduleSessionCacheSave
@@ -92,11 +97,12 @@ function saveSessionMetaCache() {
     }
     const obj = {};
     for (const [key, value] of sessionCache) {
-      // omp/pi 缓存含完整消息 entries（单个可达 6MB），持久化只存元数据
-      if ((key.startsWith('omp:') || key.startsWith('pi:')) && value && value.data) {
+      // omp/pi/dsh 缓存含完整消息 entries（单个可达 6MB），持久化只存元数据
+      if ((key.startsWith('omp:') || key.startsWith('pi:') || key.startsWith('dsh:')) && value && value.data) {
         const metaOnly = Object.assign({}, value);
         metaOnly.data = Object.assign({}, value.data);
         delete metaOnly.data.entries;
+        delete metaOnly.data.events; // dsh 缓存字段为 events
         obj[key] = metaOnly;
         continue;
       }
@@ -1500,7 +1506,7 @@ function isOpenCodeProject(pid) {
  * Read OpenCode sidecar meta for a session.
  */
 function readOpenCodeSidecarMeta(sessionId) {
-  const metaPath = path.join(OPENCODE_SESSION_META_DIR, `${sessionId}.json`);
+  const metaPath = path.join(OPENCODE_SESSION_META_DIR, sessionId + '.json');
   try {
     if (fs.existsSync(metaPath)) {
       return JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
@@ -2907,6 +2913,486 @@ function findPiSessionFile(sessionId) {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// DeepSeek Harness (dsh) 数据源
+// 目录布局: ~/.dsh/sessions/<projectKey>/<sessionId>/session.jsonl.zstd
+// 文件结构: Zstandard 多帧串联容器（每帧一个独立可解码的完整帧，尾部可能有
+//   正在写入的未完成帧），解码后为 JSONL：
+//   第1行  session header: {"type":"session","version":0,"id":"<uuid>","createdAt":<ms>,"cwd":"D:\\..."}
+//   之后   events: {"type":"user/message|assistant/message|tool/call|tool/result|
+//                     session/title|request/header|turn/start|step/start|...","seq":N,"time":<ms>,"data":{...}}
+//   - 用户输入事件的 source.kind === 'user'；plugin/skill-catalog 等为系统注入（过滤掉）
+//   - session/title 事件提供会话标题（provider 生成优先，fallback 截断标题次之）
+//   - assistant/message 自带 usage: inputTokens/outputTokens/cacheReadTokens/reasoningTokens
+//   - 会话被 fork 时含 seed 事件（session/end-seed 之前的为继承历史，一并展示）
+// ---------------------------------------------------------------------------
+
+// zstd 支持自 Node 22.2（node:zlib.zstdDecompressSync）；旧版本自动停用该数据源
+const DSH_HAS_ZSTD = typeof require('zlib').zstdDecompressSync === 'function';
+const DSH_ZSTD_MAGIC = 4247762216; // 0xFD2FB528 little-endian
+
+/**
+ * 扫描 zstd 串联帧边界（与 dsh-session-persistence-jsonl 的 scanZstdFrames 同构）。
+ * @returns {{ frames: Array<{start:number,end:number}>, tornStart?: number }}
+ */
+function scanDshZstdFrames(buffer) {
+  const frames = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    const start = offset;
+    if (buffer.length - offset < 4) return { frames, tornStart: start };
+    if (buffer.readUInt32LE(offset) !== DSH_ZSTD_MAGIC) {
+      return { frames, tornStart: start }; // 损坏或非 zstd，丢弃后续
+    }
+    offset += 4;
+    if (offset === buffer.length) return { frames, tornStart: start };
+    const descriptor = buffer.readUInt8(offset);
+    offset += 1;
+    if ((descriptor & 24) !== 0) return { frames, tornStart: start };
+    const contentSizeFlag = descriptor >>> 6;
+    const singleSegment = (descriptor & 32) !== 0;
+    const checksum = (descriptor & 4) !== 0;
+    const dictionaryFlag = descriptor & 3;
+    const dictionaryBytes = dictionaryFlag === 3 ? 4 : dictionaryFlag;
+    const contentSizeBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : 1 << contentSizeFlag;
+    const remainingHeaderBytes = (singleSegment ? 0 : 1) + dictionaryBytes + contentSizeBytes;
+    if (buffer.length - offset < remainingHeaderBytes) return { frames, tornStart: start };
+    offset += remainingHeaderBytes;
+    for (;;) {
+      if (buffer.length - offset < 3) return { frames, tornStart: start };
+      const blockHeader = buffer.readUIntLE(offset, 3);
+      offset += 3;
+      const lastBlock = (blockHeader & 1) !== 0;
+      const blockType = blockHeader >>> 1 & 3;
+      const blockSize = blockHeader >>> 3;
+      if (blockType === 3) return { frames, tornStart: start };
+      const payloadBytes = blockType === 1 ? 1 : blockSize;
+      if (buffer.length - offset < payloadBytes) return { frames, tornStart: start };
+      offset += payloadBytes;
+      if (lastBlock) break;
+    }
+    if (checksum) {
+      if (buffer.length - offset < 4) return { frames, tornStart: start };
+      offset += 4;
+    }
+    frames.push({ start, end: offset });
+  }
+  return { frames };
+}
+
+/**
+ * 同步解码 session.jsonl.zstd 为明文 JSONL。
+ * 完整帧用同步 API 解码；尾部未完成帧（活跃会话的 flush 帧）跳过——
+ * 会话结束写入后帧即完整，故仅活跃会话可能缺失最后一批增量。
+ */
+function decodeDshSessionFile(filePath) {
+  if (!DSH_HAS_ZSTD) throw new Error('DSH 会话读取需要 Node >= 22.2（node:zlib zstd 支持）');
+  const zlib = require('zlib');
+  const buf = fs.readFileSync(filePath);
+  const { frames } = scanDshZstdFrames(buf);
+  let out = '';
+  for (const f of frames) {
+    out += zlib.zstdDecompressSync(buf.subarray(f.start, f.end)).toString('utf-8');
+  }
+  return out;
+}
+
+/** 将 DSH content blocks（OpenAI 风格）拼接为纯文本。 */
+function dshBlocksToText(blocks) {
+  if (!Array.isArray(blocks)) return '';
+  const parts = [];
+  const walk = (bs) => {
+    for (const b of bs) {
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'text' && typeof b.text === 'string') parts.push(b.text);
+      else if (b.type === 'tool-result' && Array.isArray(b.content)) walk(b.content);
+    }
+  };
+  walk(blocks);
+  return parts.join('\n');
+}
+
+/**
+ * DSH event -> 内部消息格式（与 omp/pi 相同的统一结构）。
+ * user 只保留真实用户输入（source.kind === 'user'，过滤插件/系统注入）。
+ */
+function dshEventToInternal(event) {
+  if (!event || typeof event !== 'object') return null;
+  const data = event.data || {};
+  const ts = typeof event.time === 'number' ? new Date(event.time).toISOString() : null;
+
+  if (event.type === 'user/message') {
+    const kind = data.source && data.source.kind;
+    if (kind && kind !== 'user') return null;
+    const text = dshBlocksToText(data.content);
+    if (!text || !text.trim()) return null;
+    return { type: 'user', timestamp: ts, text: stripXmlTags(text) };
+  }
+
+  if (event.type === 'assistant/message') {
+    const message = data.message || {};
+    const blocks = [];
+    for (const b of (Array.isArray(message.content) ? message.content : [])) {
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'reasoning' && b.text) {
+        blocks.push({ type: 'thinking', thinking: b.text });
+      } else if (b.type === 'text' && b.text) {
+        blocks.push({ type: 'text', text: b.text });
+      } else if (b.type === 'tool-call' && b.name) {
+        let input = b.arguments;
+        if (typeof input === 'string') {
+          try { input = JSON.parse(input); } catch { /* keep raw */ }
+        }
+        blocks.push({ type: 'tool_use', name: b.name, input: input === undefined ? null : input });
+      }
+    }
+    if (blocks.length === 0) return null;
+    const usage = data.usage ? {
+      input_tokens: data.usage.inputTokens || 0,
+      output_tokens: data.usage.outputTokens || 0,
+      cache_creation_input_tokens: data.usage.cacheWriteTokens || data.usage.cacheCreationTokens || 0,
+      cache_read_input_tokens: data.usage.cacheReadTokens || 0,
+    } : null;
+    const model = (message.source && message.source.model) || null;
+    return { type: 'assistant', timestamp: ts, model, usage, blocks };
+  }
+
+  if (event.type === 'tool/result') {
+    const message = data.message || {};
+    const callId = (message.source && message.source.callId) || null;
+    let isError = false;
+    let text = '';
+    if (Array.isArray(message.content)) {
+      const parts = [];
+      for (const b of message.content) {
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'tool-result') {
+          if (b.isError) isError = true;
+          if (Array.isArray(b.content)) {
+            for (const inner of b.content) {
+              if (inner && inner.type === 'text' && typeof inner.text === 'string') parts.push(inner.text);
+            }
+          }
+        }
+      }
+      text = parts.join('\n');
+    }
+    return { type: 'tool', timestamp: ts, name: data.name || 'tool', toolCallId: callId, text, isError };
+  }
+
+  return null;
+}
+
+/**
+ * 读取 DSH 会话完整数据（头 + 事件 + 统计），带 mtime + sidecar mtime 缓存。
+ */
+function readDshSessionData(filePath) {
+  const sessionId = path.basename(path.dirname(filePath));
+  const cacheKey = 'dsh:' + filePath;
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return null; }
+
+  let sidecarMtime = 0;
+  try { sidecarMtime = fs.statSync(path.join(DSH_SESSION_META_DIR, sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
+
+  const cached = sessionCache.get(cacheKey);
+  if (cached && cached.mtime === stat.mtimeMs && cached.sidecarMtime === sidecarMtime) {
+    return cached.data;
+  }
+
+  try {
+    const content = decodeDshSessionFile(filePath);
+    const head = { id: null, createdAt: null, cwd: null, delegationDepth: 0, agentPreset: null };
+    const events = [];
+    let currentModel = null;
+    let currentProvider = null;
+    let firstTs = null;
+    let lastTs = null;
+    let firstUserText = null;
+    let title = null;
+    let titleKind = null;
+
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let obj;
+      try { obj = JSON.parse(line); } catch { continue; }
+      if (!obj || typeof obj !== 'object') continue;
+
+      if (obj.type === 'session') {
+        head.id = obj.id || head.id;
+        head.createdAt = obj.createdAt != null ? obj.createdAt : head.createdAt;
+        head.cwd = obj.cwd || head.cwd;
+        head.delegationDepth = obj.delegationDepth || 0;
+        head.agentPreset = obj.agentPreset || null;
+        continue;
+      }
+
+      const data = obj.data || {};
+      const time = typeof obj.time === 'number' ? obj.time : null;
+      if (time) {
+        if (!firstTs || time < firstTs) firstTs = time;
+        if (!lastTs || time > lastTs) lastTs = time;
+      }
+
+      if (obj.type === 'session/title' && data.title) {
+        // 最后写入的标题生效；provider（LLM 生成）优先于 fallback 截断
+        if (!title || (data.source && data.source.kind === 'provider') || titleKind !== 'provider') {
+          title = data.title;
+          titleKind = (data.source && data.source.kind) || null;
+        }
+        continue;
+      }
+
+      if (obj.type === 'request/header' && data.header && data.header.config) {
+        currentModel = data.header.config.model || currentModel;
+        currentProvider = data.header.config.provider || currentProvider;
+        continue;
+      }
+      if (obj.type === 'request/context') {
+        currentModel = data.model || currentModel;
+        currentProvider = data.provider || currentProvider;
+        continue;
+      }
+
+      if (obj.type === 'user/message') {
+        const kind = data.source && data.source.kind;
+        if (kind && kind !== 'user') continue;
+        if (!firstUserText) {
+          const t = dshBlocksToText(data.content);
+          if (t && t.trim()) firstUserText = stripXmlTags(t).trim().substring(0, 100);
+        }
+      }
+
+      if (obj.type === 'assistant/message') {
+        const m = data.message || {};
+        if (m.source && m.source.model) currentModel = m.source.model;
+        if (m.source && m.source.provider) currentProvider = m.source.provider;
+      }
+
+      events.push(obj);
+    }
+
+    // Token 用量聚合
+    const usageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    let messageCount = 0;
+    for (const e of events) {
+      const d = e.data || {};
+      if (e.type === 'user/message') {
+        const kind = d.source && d.source.kind;
+        if (kind && kind !== 'user') continue;
+        messageCount++;
+      } else if (e.type === 'assistant/message') {
+        messageCount++;
+        if (d.usage) {
+          usageTotals.input += d.usage.inputTokens || 0;
+          usageTotals.output += d.usage.outputTokens || 0;
+          usageTotals.cacheRead += d.usage.cacheReadTokens || 0;
+          usageTotals.cacheWrite += d.usage.cacheWriteTokens || d.usage.cacheCreationTokens || 0;
+        }
+      }
+    }
+
+    const data = {
+      head,
+      events,
+      messageCount,
+      usageTotals,
+      model: currentModel || null,
+      provider: currentProvider || null,
+      title: title || null,
+      created: head.createdAt != null
+        ? new Date(head.createdAt).toISOString()
+        : (firstTs ? new Date(firstTs).toISOString() : stat.birthtime.toISOString()),
+      modified: lastTs ? new Date(lastTs).toISOString() : stat.mtime.toISOString(),
+      firstPrompt: firstUserText || null,
+    };
+    sessionCache.set(cacheKey, { mtime: stat.mtimeMs, sidecarMtime, data });
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 提取 DSH 会话元数据。
+ */
+function extractDshSessionMeta(filePath, sessionId, projectPath) {
+  const data = readDshSessionData(filePath);
+  if (!data) return null;
+  const sidecar = readSidecarMeta(DSH_SESSIONS_DIR, sessionId);
+  return {
+    sessionId,
+    firstPrompt: data.firstPrompt || 'No prompt',
+    customName: sidecar.customName || null,
+    displayName: sidecar.customName || data.title || data.firstPrompt || 'Untitled',
+    messageCount: data.messageCount,
+    created: data.created,
+    modified: data.modified,
+    gitBranch: null,
+    projectPath: projectPath || data.head.cwd || null,
+    tags: sidecar.tags || [],
+    isFavorite: sidecar.isFavorite || false,
+    isDeleted: sidecar.isDeleted || false,
+    source: 'dsh',
+    model: data.model || null,
+    provider: data.provider || null,
+  };
+}
+
+/**
+ * 解析 DSH 会话为内部消息格式。
+ */
+function parseDshSession(filePath) {
+  const data = readDshSessionData(filePath);
+  if (!data) return { messages: [], customNameFromJsonl: null };
+  const rawMessages = [];
+  for (const event of data.events) {
+    const msg = dshEventToInternal(event);
+    if (msg) rawMessages.push(msg);
+  }
+  return { messages: mergeAssistantTurns(rawMessages), customNameFromJsonl: data.title || null };
+}
+
+/**
+ * 读取 DSH 会话头部信息（仅解码第一帧，快速列表标题回退）。
+ * 返回 { id, createdAt, cwd }；标题需完整读取（session/title 事件可能在任意位置）。
+ */
+function readDshSessionHead(filePath) {
+  const cacheKey = 'dsh-head:' + filePath;
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return null; }
+
+  const cached = sessionCache.get(cacheKey);
+  if (cached && cached.mtime === stat.mtimeMs) return cached.data;
+
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(Math.min(64 * 1024, stat.size));
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+
+    // 从缓冲区开头扫描完整 zstd 帧并解码（header 行位于第一帧）
+    let head = { id: null, createdAt: null, cwd: null };
+    const zlib = require('zlib');
+    const { frames } = scanDshZstdFrames(buf.subarray(0, bytesRead));
+    if (frames.length > 0) {
+      const decoded = zlib.zstdDecompressSync(buf.subarray(frames[0].start, frames[0].end)).toString('utf-8');
+      const firstLine = decoded.split(/\r?\n/)[0];
+      if (firstLine && firstLine.trim()) {
+        const obj = JSON.parse(firstLine);
+        if (obj && obj.type === 'session') {
+          head = {
+            id: obj.id || null,
+            createdAt: obj.createdAt != null ? obj.createdAt : null,
+            cwd: obj.cwd || null,
+          };
+        }
+      }
+    }
+    sessionCache.set(cacheKey, { mtime: stat.mtimeMs, data: head });
+    return head;
+  } catch {
+    return null;
+  }
+}
+
+// dsh 项目缓存（30 秒 TTL）
+const dshProjectCache = new Map();
+let dshProjectCacheTime = 0;
+const DSH_CACHE_TTL = 30000;
+
+/**
+ * 列出 dsh 项目（按 projectKey 目录分组）。
+ * projectKey 是 cwd 的有损编码（分隔符变 '-'），项目路径优先取 header.cwd。
+ */
+function listDshProjects() {
+  const projectMap = new Map();
+  if (!DSH_HAS_ZSTD || !fs.existsSync(DSH_SESSIONS_DIR)) return [];
+
+  for (const projDir of fs.readdirSync(DSH_SESSIONS_DIR, { withFileTypes: true })) {
+    if (!projDir.isDirectory() || projDir.name.startsWith('.') || projDir.name === 'session-meta') continue;
+    const projPath = path.join(DSH_SESSIONS_DIR, projDir.name);
+    let sessionDirs;
+    try {
+      sessionDirs = fs.readdirSync(projPath, { withFileTypes: true });
+    } catch { continue; }
+
+    const projectId = 'dsh:' + projDir.name;
+    let projectPath = null;
+
+    for (const sessDir of sessionDirs) {
+      if (!sessDir.isDirectory() || sessDir.name.startsWith('.')) continue;
+      const sessPath = path.join(projPath, sessDir.name);
+      let files;
+      try {
+        files = fs.readdirSync(sessPath);
+      } catch { continue; }
+      const logFile = files.find(f => f === 'session.jsonl.zstd' || f === 'session.jsonl');
+      if (!logFile) continue;
+      const filePath = path.join(sessPath, logFile);
+
+      const head = readDshSessionHead(filePath);
+      if (head && head.cwd) projectPath = projectPath || head.cwd;
+
+      let stat;
+      try { stat = fs.statSync(filePath); } catch { continue; }
+
+      if (!projectMap.has(projectId)) {
+        projectMap.set(projectId, { projectId, projectPath: projectPath || 'unknown', sessions: [] });
+      }
+      projectMap.get(projectId).sessions.push({
+        sessionId: sessDir.name,
+        filePath,
+        displayName: null, // 标题需完整读取（extractDshSessionMeta 兜底）
+        modified: stat.mtime.toISOString(),
+        model: null,
+      });
+    }
+  }
+  return Array.from(projectMap.values());
+}
+
+function getDshProjects() {
+  const now = Date.now();
+  if (now - dshProjectCacheTime < DSH_CACHE_TTL && dshProjectCache.size > 0) {
+    return Array.from(dshProjectCache.values());
+  }
+  const projects = listDshProjects();
+  dshProjectCache.clear();
+  for (const p of projects) {
+    dshProjectCache.set(p.projectId, p);
+  }
+  dshProjectCacheTime = now;
+  return projects;
+}
+
+function findDshSessionFile(sessionId) {
+  const projects = getDshProjects();
+  for (const proj of projects) {
+    for (const sess of proj.sessions) {
+      if (sess.sessionId === sessionId) return sess.filePath;
+    }
+  }
+  return null;
+}
+
+function isDshProject(pid) {
+  return pid.startsWith('dsh:');
+}
+
+/**
+ * dsh resume 命令：优先 tui profile（官方支持 --resume），否则退回 web profile。
+ */
+function dshResumeCommand(sessionId) {
+  let profiles = [];
+  try {
+    profiles = fs.readdirSync(path.join(DSH_DIR, 'profiles')).filter(p => p !== 'node_modules');
+  } catch { /* no profiles */ }
+  if (profiles.includes('tui')) return 'dsh --profile tui --resume ' + sessionId;
+  return 'dsh --profile web';
+}
+
+
 // 合并项目的 ID 映射：主ID -> 所有ID列表
 // ---------------------------------------------------------------------------
 const mergedProjectIds = new Map(); // 主ID -> [所有ID]
@@ -3136,6 +3622,39 @@ function getMergedProjects() {
     }
   }
   for (const [key, proj] of piMap) {
+    projects.push(proj);
+    if (proj.ids.length > 1) {
+      mergedProjectIds.set(proj.id, proj.ids);
+    }
+  }
+
+  // dsh 项目（按路径合并）
+  const dshMap = new Map();
+  const dshProjects = getDshProjects();
+  for (const dp of dshProjects) {
+    const sessionCount = dp.sessions.filter(s => {
+      const meta = extractDshSessionMeta(s.filePath, s.sessionId, dp.projectPath);
+      return meta && meta.messageCount > 0 && !meta.isDeleted;
+    }).length;
+    if (sessionCount === 0) continue;
+
+    const displayPath = normalizePath(dp.projectPath || 'unknown');
+
+    if (dshMap.has(displayPath)) {
+      dshMap.get(displayPath).sessionCount += sessionCount;
+      dshMap.get(displayPath).ids.push(dp.projectId);
+    } else {
+      dshMap.set(displayPath, {
+        id: dp.projectId,
+        ids: [dp.projectId],
+        name: displayPath,
+        shortName: displayPath,
+        sessionCount,
+        source: 'dsh',
+      });
+    }
+  }
+  for (const [key, proj] of dshMap) {
     projects.push(proj);
     if (proj.ids.length > 1) {
       mergedProjectIds.set(proj.id, proj.ids);
@@ -3461,6 +3980,53 @@ function buildUnifiedSessions(opts) {
     }
   }
 
+  // --- dsh ---
+  if (!sourceFilter || sourceFilter === 'dsh') {
+    const dshProjects = getDshProjects();
+    for (const dp of dshProjects) {
+      for (const sess of dp.sessions) {
+        if (lite) {
+          const sidecar = readSidecarMeta(DSH_SESSIONS_DIR, sess.sessionId);
+          if (sidecar.isDeleted) continue;
+          const customName = sidecar.customName || null;
+          const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
+          allSessions.push({
+            sessionId: sess.sessionId,
+            title,
+            projectId: dp.projectId,
+            projectDir: dp.projectPath || null,
+            source: 'dsh',
+            createdAt: null,
+            lastActiveAt: sess.modified || null,
+            messageCount: 0,
+            tags: sidecar.tags || [],
+            isFavorite: !!sidecar.isFavorite,
+            resumeCommand: dshResumeCommand(sess.sessionId),
+            sourcePath: sess.filePath,
+            lite: true,
+          });
+        } else {
+          const meta = extractDshSessionMeta(sess.filePath, sess.sessionId, dp.projectPath);
+          if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
+          allSessions.push({
+            sessionId: meta.sessionId,
+            title: meta.displayName,
+            projectId: dp.projectId,
+            projectDir: dp.projectPath || null,
+            source: 'dsh',
+            createdAt: meta.created,
+            lastActiveAt: meta.modified,
+            messageCount: meta.messageCount,
+            tags: meta.tags,
+            isFavorite: meta.isFavorite,
+            resumeCommand: dshResumeCommand(meta.sessionId),
+            sourcePath: sess.filePath,
+          });
+        }
+      }
+    }
+  }
+
   return sortUnifiedSessions(allSessions);
 }
 
@@ -3577,6 +4143,25 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
           for (const sess of pp.sessions) {
             const meta = extractPiSessionMeta(sess.filePath, sess.sessionId, pp.projectPath);
             if (!meta.isDeleted) {
+              sessions.push(meta);
+            }
+          }
+        }
+      }
+      sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
+      return res.json(sessions);
+    }
+
+    // Handle dsh projects
+    if (isDshProject(pid)) {
+      const dshProjects = getDshProjects();
+      const allIds = mergedProjectIds.get(pid) || [pid];
+      const sessions = [];
+      for (const dp of dshProjects) {
+        if (allIds.includes(dp.projectId)) {
+          for (const sess of dp.sessions) {
+            const meta = extractDshSessionMeta(sess.filePath, sess.sessionId, dp.projectPath);
+            if (meta && meta.messageCount > 0 && !meta.isDeleted) {
               sessions.push(meta);
             }
           }
@@ -3749,6 +4334,35 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
       });
     }
 
+    // Handle dsh sessions
+    if (isDshProject(pid)) {
+      const dshFile = findDshSessionFile(sid);
+      if (!dshFile || !fs.existsSync(dshFile)) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+
+      const { messages, customNameFromJsonl } = parseDshSession(dshFile);
+      const sidecar = readSidecarMeta(DSH_SESSIONS_DIR, sid);
+      const customName = sidecar.customName || customNameFromJsonl || null;
+      const tags = sidecar.tags || [];
+      const isFavorite = sidecar.isFavorite || false;
+      const dshData = readDshSessionData(dshFile);
+
+      return res.json({
+        source: 'dsh',
+        messages,
+        model: dshData && dshData.model || null,
+        customName,
+        tags,
+        isFavorite,
+        fileChanges: [], // dsh 不记录文件变更（Diff 视图不适用）
+        totalMessages: messages.length,
+        page: 1,
+        pageSize: messages.length,
+        totalPages: 1,
+      });
+    }
+
     // Claude sessions — find file in main directory or merged directories (including WSL)
     const sessionFile = findSessionFile(pid, sid);
     if (!sessionFile) {
@@ -3877,6 +4491,18 @@ app.post('/api/sessions/batch-meta', (req, res) => {
           for (const [key] of sessionCache) {
             if (String(key).includes(sid)) sessionCache.delete(key);
           }
+        } else if (isDshProject(pid)) {
+          existing = readSidecarMeta(DSH_SESSIONS_DIR, sid);
+          if (patch.customName !== undefined) existing.customName = patch.customName;
+          if (patch.tags !== undefined) existing.tags = patch.tags;
+          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
+          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
+          existing.updatedAt = new Date().toISOString();
+          writeSidecarMeta(DSH_SESSIONS_DIR, sid, existing);
+          for (const [key] of sessionCache) {
+            if (String(key).includes(sid)) sessionCache.delete(key);
+          }
+
         } else if (isCodexProject(pid)) {
           existing = readSidecarMeta(CODEX_SESSIONS_DIR, sid);
           if (patch.customName !== undefined) existing.customName = patch.customName;
@@ -4009,6 +4635,28 @@ app.put('/api/projects/:pid/sessions/:sid/meta', (req, res) => {
       existing.updatedAt = new Date().toISOString();
 
       writeSidecarMeta(PI_SESSIONS_DIR, sid, existing);
+      for (const [key] of sessionCache) {
+        if (String(key).includes(sid)) sessionCache.delete(key);
+      }
+      return res.json({ ok: true, meta: existing });
+    }
+
+    // Handle dsh sessions
+    if (isDshProject(pid)) {
+      const dshFile = findDshSessionFile(sid);
+      if (!dshFile) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+      const { customName, tags, isFavorite, isDeleted } = req.body;
+      const existing = readSidecarMeta(DSH_SESSIONS_DIR, sid);
+
+      if (customName !== undefined) existing.customName = customName;
+      if (tags !== undefined) existing.tags = tags;
+      if (isFavorite !== undefined) existing.isFavorite = isFavorite;
+      if (isDeleted !== undefined) existing.isDeleted = isDeleted;
+      existing.updatedAt = new Date().toISOString();
+
+      writeSidecarMeta(DSH_SESSIONS_DIR, sid, existing);
       for (const [key] of sessionCache) {
         if (String(key).includes(sid)) sessionCache.delete(key);
       }
@@ -4394,6 +5042,62 @@ app.get('/api/search', (req, res) => {
                 sessionName: sess.displayName || sess.sessionId.substring(0, 8),
                 matchContext,
                 timestamp: obj.timestamp || null,
+              });
+              break; // 每个会话最多一条命中
+            }
+          }
+        }
+      }
+    }
+
+
+    // Search dsh sessions
+    if (results.length < MAX_RESULTS) {
+      const dshProjectsSearch = getDshProjects();
+      const targetDsh = projectFilter
+        ? dshProjectsSearch.filter(p => p.projectId === projectFilter)
+        : dshProjectsSearch;
+
+      outerDsh:
+      for (const dp of targetDsh) {
+        for (const sess of dp.sessions) {
+          if (results.length >= MAX_RESULTS) break outerDsh;
+
+          const dshSidecar = readSidecarMeta(DSH_SESSIONS_DIR, sess.sessionId);
+          if (dshSidecar.isDeleted) continue;
+
+          const data = readDshSessionData(sess.filePath);
+          if (!data) continue;
+
+          let sessionName = null;
+          for (const event of data.events) {
+            if (results.length >= MAX_RESULTS) break;
+            if (event.type !== 'user/message' && event.type !== 'assistant/message') continue;
+
+            if (event.type === 'user/message') {
+              const kind = event.data && event.data.source && event.data.source.kind;
+              if (kind && kind !== 'user') continue;
+            }
+
+            const text = dshBlocksToText(event.data && event.data.message ? event.data.message.content : (event.data ? event.data.content : null));
+            if (!text) continue;
+
+            const lowerText = text.toLowerCase();
+            const idx = lowerText.indexOf(query);
+            if (idx !== -1) {
+              const contextStart = Math.max(0, idx - 50);
+              const contextEnd = Math.min(text.length, idx + query.length + 50);
+              const matchContext = (contextStart > 0 ? '...' : '') +
+                text.substring(contextStart, contextEnd) +
+                (contextEnd < text.length ? '...' : '');
+
+              results.push({
+                projectId: dp.projectId,
+                projectName: dp.projectPath,
+                sessionId: sess.sessionId,
+                sessionName: sessionName || data.title || sess.sessionId.substring(0, 8),
+                matchContext,
+                timestamp: event.time ? new Date(event.time).toISOString() : null,
               });
               break; // 每个会话最多一条命中
             }
@@ -4840,6 +5544,67 @@ app.get('/api/stats', (req, res) => {
       }
     }
 
+    // Aggregate dsh stats（usage 挂在 assistant/message 事件的 usage 字段）
+    const dshStatsProjects = getDshProjects();
+    const targetDshStats = projectFilter
+      ? dshStatsProjects.filter(p => p.projectId === projectFilter)
+      : dshStatsProjects;
+
+    for (const dp of targetDshStats) {
+      let projectInput = 0;
+      let projectOutput = 0;
+      let projectSessionCount = 0;
+
+      for (const sess of dp.sessions) {
+        const dshStatsSidecar = readSidecarMeta(DSH_SESSIONS_DIR, sess.sessionId);
+        if (dshStatsSidecar.isDeleted) continue;
+
+        const data = readDshSessionData(sess.filePath);
+        if (!data || data.messageCount === 0) continue;
+        projectSessionCount++;
+        totalMessages += data.messageCount;
+
+        const u = data.usageTotals;
+        totalTokens.input += u.input;
+        totalTokens.output += u.output;
+        totalTokens.cacheRead += u.cacheRead;
+        totalTokens.cacheCreation += u.cacheWrite;
+        projectInput += u.input;
+        projectOutput += u.output;
+
+        // 每日聚合（按会话最后活动时间近似归属）
+        if (data.modified) {
+          const ts = new Date(data.modified);
+          if (ts >= thirtyDaysAgo) {
+            const dateStr = ts.toISOString().split('T')[0];
+            const existing = dailyMap.get(dateStr) || { input: 0, output: 0 };
+            existing.input += u.input;
+            existing.output += u.output;
+            dailyMap.set(dateStr, existing);
+          }
+        }
+
+        const model = data.model || 'dsh';
+        const modelEntry = byModelMap.get(model) || { count: 0, input: 0, output: 0 };
+        modelEntry.count += 1;
+        modelEntry.input += u.input;
+        modelEntry.output += u.output;
+        byModelMap.set(model, modelEntry);
+      }
+
+      totalSessions += projectSessionCount;
+
+      if (projectInput > 0 || projectOutput > 0) {
+        byProjectMap.set(dp.projectId, {
+          projectId: dp.projectId,
+          projectName: dp.projectPath,
+          input: projectInput,
+          output: projectOutput,
+          source: 'dsh',
+        });
+      }
+    }
+
     // Build daily array sorted by date
     const daily = Array.from(dailyMap.entries())
       .map(([date, vals]) => ({ date, input: vals.input, output: vals.output }))
@@ -5131,6 +5896,7 @@ app.get('/api/tags', (req, res) => {
       PI_SESSION_META_DIR,
       path.join(CODEX_SESSIONS_DIR, 'session-meta'),
       OPENCODE_SESSION_META_DIR,
+      DSH_SESSION_META_DIR,
     ];
     for (const metaDir of extraMetaDirs) {
       let metaFiles;
@@ -5524,6 +6290,15 @@ app.post('/api/open-terminal', (req, res) => {
       projectPath = pp.projectPath;
       // pi 支持全局按 ID 解析（resolveSessionPath 走 SessionManager.listAll）
       command = `pi --session ${sessionId}`;
+    } else if (isDshProject(projectId)) {
+      // dsh 项目：从缓存中查找项目路径
+      const dshProjects = getDshProjects();
+      const dp = dshProjects.find(p => p.projectId === projectId);
+      if (!dp || !dp.projectPath) {
+        return res.status(404).json({ error: 'DSH project not found' });
+      }
+      projectPath = dp.projectPath;
+      command = dshResumeCommand(sessionId);
     } else {
       // Claude 项目：查找会话文件所在的目录（支持合并项目和 WSL）
       const sessionFile = findSessionFile(projectId, sessionId);
@@ -5611,6 +6386,8 @@ app.get('/api/resume-command', (req, res) => {
       command = `omp --resume ${sessionId}`;
     } else if (isPiProject(projectId)) {
       command = `pi --session ${sessionId}`;
+    } else if (isDshProject(projectId)) {
+      command = dshResumeCommand(sessionId);
     } else {
       command = `claude --resume ${sessionId}`;
     }
@@ -5672,6 +6449,14 @@ app.get('/api/projects/:pid/export', async (req, res) => {
         const sidecar = readSidecarMeta(PI_SESSIONS_DIR, s.sessionId);
         return !sidecar.isDeleted;
       }).map(s => s.sessionId);
+    } else if (isDshProject(pid)) {
+      const dshProjects = getDshProjects();
+      const dp = dshProjects.find(p => p.projectId === pid);
+      if (!dp) return res.status(404).json({ error: 'Project not found' });
+      sessions = dp.sessions.filter(s => {
+        const sidecar = readSidecarMeta(DSH_SESSIONS_DIR, s.sessionId);
+        return !sidecar.isDeleted;
+      }).map(s => s.sessionId);
     } else {
       const projectDir = path.join(PROJECTS_DIR, pid);
       if (!fs.existsSync(projectDir)) return res.status(404).json({ error: 'Project not found' });
@@ -5703,6 +6488,8 @@ app.get('/api/projects/:pid/export', async (req, res) => {
           content = buildOmpMarkdown(sid);
         } else if (isPiProject(pid)) {
           content = buildPiMarkdown(sid);
+        } else if (isDshProject(pid)) {
+          content = buildDshMarkdown(sid);
         } else {
           content = buildClaudeMarkdown(pid, sid);
         }
@@ -5732,6 +6519,11 @@ app.get('/api/projects/:pid/export', async (req, res) => {
           const filePath = findPiSessionFile(sid);
           if (filePath && fs.existsSync(filePath)) {
             content = fs.readFileSync(filePath, 'utf-8');
+          }
+        } else if (isDshProject(pid)) {
+          const filePath = findDshSessionFile(sid);
+          if (filePath && fs.existsSync(filePath)) {
+            content = decodeDshSessionFile(filePath); // 解码后的明文 JSONL
           }
         } else {
           const jsonlPath = path.join(PROJECTS_DIR, pid, `${sid}.jsonl`);
@@ -6037,6 +6829,63 @@ function buildPiMarkdown(sid) {
     } else if (msg.type === 'tool') {
       lines.push('> *[Tool: ' + (msg.name || 'tool') + ']*');
       lines.push('');
+    }
+  });
+
+  return lines.join('\n');
+}
+
+// 辅助函数：构建 dsh 会话的 Markdown
+function buildDshMarkdown(sid) {
+  const filePath = findDshSessionFile(sid);
+  if (!filePath || !fs.existsSync(filePath)) return null;
+
+  const { messages, customNameFromJsonl } = parseDshSession(filePath);
+  const sidecar = readSidecarMeta(DSH_SESSIONS_DIR, sid);
+  const title = sidecar.customName || customNameFromJsonl || sid;
+  const dshData = readDshSessionData(filePath);
+
+  const lines = [];
+  lines.push('# Session: ' + title);
+  lines.push('---');
+  lines.push('');
+  if (dshData && dshData.model) {
+    lines.push('> Model: ' + dshData.model);
+    lines.push('');
+  }
+
+  messages.forEach(function (msg) {
+    if (msg.type === 'user') {
+      lines.push('## User');
+      lines.push('');
+      lines.push(msg.text || '');
+      lines.push('');
+    } else if (msg.type === 'assistant') {
+      var modelLabel = msg.model || 'DSH';
+      lines.push('## Assistant (' + modelLabel + ')');
+      lines.push('');
+
+      if (msg.blocks && msg.blocks.length > 0) {
+        msg.blocks.forEach(function (block) {
+          if (block.type === 'text') {
+            lines.push(block.text || '');
+            lines.push('');
+          } else if (block.type === 'thinking') {
+            lines.push('> *[Thinking]*: ' + (block.thinking || block.text || '').substring(0, 200) + '...');
+            lines.push('');
+          } else if (block.type === 'tool_use') {
+            lines.push('> *[Tool: ' + (block.name || 'unknown') + ']*');
+            lines.push('');
+          }
+        });
+      }
+    } else if (msg.type === 'tool') {
+      lines.push('> *[Tool Result: ' + (msg.name || 'tool') + ']*');
+      lines.push('');
+      if (msg.text) {
+        lines.push(msg.text.substring(0, 500));
+        lines.push('');
+      }
     }
   });
 

@@ -4,7 +4,7 @@
 
 Inkstone 后端在 `server.js` 中提供 14 个 RESTful API 端点。除导出接口外均返回 JSON，错误统一为 `{ error: string }`（HTTP 400/404/500）。
 
-- 数据源 `source` 取值：`claude` / `codex` / `opencode` / `reasonix` / `omp`
+- 数据源 `source` 取值：`claude` / `codex` / `opencode` / `reasonix` / `omp` / `pi` / `dsh`
 - 相关文档：[数据存储](data-storage.md) · [浏览与导航](browse-and-navigate.md) · [会话管理](session-management.md) · [搜索](search.md) · [统计](stats.md) · [时间线](timeline.md) · [Prompt 库](prompts.md)
 
 ## 端点总览
@@ -30,7 +30,7 @@ Inkstone 后端在 `server.js` 中提供 14 个 RESTful API 端点。除导出�
 
 ## 1. GET /api/projects
 
-获取所有含会话的项目列表（五数据源聚合）。
+获取所有含会话的项目列表（七数据源聚合）。
 
 **请求**：无参数。
 

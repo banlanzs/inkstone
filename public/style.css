@@ -563,6 +563,10 @@ body {
   color: #ffd166;
   background: rgba(255, 209, 102, 0.12);
 }
+.session-card .session-source.dsh {
+  color: #7ee787;
+}
+.session-card .session-source.dsh::before { background: #7ee787; }
 .session-card .session-source.pi::before { background: #ffd166; }
 
 .session-card .session-id {
