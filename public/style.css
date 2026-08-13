@@ -266,8 +266,9 @@ body {
 }
 
 .view-header h2 {
-  font-size: 16px;
-  font-weight: 600;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
 }
 
 /* === Session List Header === */
@@ -416,6 +417,8 @@ body {
 .session-card.active {
   background: var(--accent-glow);
   border-left-color: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-glow);
 }
 
 .session-card.favorited {
@@ -430,7 +433,7 @@ body {
 .session-card .session-name,
 .session-card .session-title {
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   margin-bottom: 8px;
   color: var(--text);
   display: -webkit-box;
@@ -670,6 +673,28 @@ body {
   color: var(--text);
 }
 
+/* Resume 主操作按钮：强调为 accent 主色 */
+#resumeBtn {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #000;
+  font-weight: 600;
+}
+
+#resumeBtn:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: #000;
+}
+
+[data-theme="light"] #resumeBtn {
+  color: #fff;
+}
+
+[data-theme="light"] #resumeBtn:hover {
+  color: #fff;
+}
+
 /* Resume button group */
 .resume-group {
   display: inline-flex;
@@ -757,7 +782,7 @@ body {
 
 .chat-header-right {
   display: flex;
-  gap: 6px;
+  gap: 4px;
   align-items: center;
   margin-left: auto;
   flex-shrink: 0;
@@ -882,7 +907,7 @@ mark.chat-search-match.chat-search-active {
 .chat-messages {
   flex: 1;
   overflow-y: auto;
-  padding: 16px 24px;
+  padding: 20px 24px;
 }
 
 .load-more {
@@ -1498,40 +1523,50 @@ canvas#tokenChart {
 .timeline-content {
   flex: 1;
   overflow-y: auto;
-  padding: 24px;
+  overflow-x: hidden;
+  padding: 32px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
 }
 
 .timeline-heatmap {
-  max-width: 960px;
+  width: 100%;
+  margin: auto 0; /* vertically center in the panel; collapses to 0 on overflow */
+  display: flex;
+  flex-direction: column;
+  align-items: center;
 }
 
 .timeline-heatmap-wrapper {
-  display: inline-flex;
+  display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+  width: 100%; /* let the calendar fill the available width */
 }
 
 .timeline-month-row {
   display: flex;
-  gap: 2px;
-  margin-bottom: 4px;
+  gap: 3px;
+  margin-bottom: 6px;
 }
 
 .timeline-month-label {
-  width: 14px;
+  flex: 1 1 0; /* one flex slot per week column, keeps labels aligned with cells */
+  min-width: 0;
   font-size: 11px;
   color: var(--text-muted);
   text-align: center;
-  flex-shrink: 0;
+  overflow: hidden;
 }
 
 .timeline-row {
   display: flex;
-  gap: 2px;
+  gap: 3px;
 }
 
 .timeline-day-label {
-  width: 32px;
+  width: 34px;
   font-size: 11px;
   color: var(--text-muted);
   display: flex;
@@ -1540,10 +1575,10 @@ canvas#tokenChart {
 }
 
 .timeline-cell {
-  width: 14px;
-  height: 14px;
-  border-radius: 2px;
-  flex-shrink: 0;
+  flex: 1 1 0; /* stretch cells to fill the row width */
+  min-width: 8px;
+  aspect-ratio: 1; /* keep cells square while scaling */
+  border-radius: max(3px, 18%);
   cursor: pointer;
   transition: outline 0.1s ease;
 }
@@ -1577,6 +1612,9 @@ canvas#tokenChart {
 }
 
 .timeline-legend-cell {
+  flex: 0 0 auto; /* keep legend swatches small, independent of calendar cell size */
+  width: 14px;
+  height: 14px;
   cursor: default;
 }
 
@@ -2933,7 +2971,7 @@ mark.flash-highlight {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   gap: 16px;
-  padding: 16px 24px;
+  padding: 20px 24px;
 }
 
 .prompt-card {
@@ -3138,6 +3176,7 @@ mark.flash-highlight {
 .group-icon.gemini { color: #f0883e; }
 .group-icon.reasonix { color: #4cc2ff; }
 .group-icon.omp { color: #ff9ece; }
+.group-icon.pi { color: #ffd166; }
 
 .group-label {
   flex: 1;
