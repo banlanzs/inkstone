@@ -123,6 +123,7 @@ dist\inkstone-win.exe
 | 可执行文件被杀毒软件拦截 | pkg 单文件二进制常见误报。添加信任或改用便携版 / npm 安装。 |
 | `EBUSY: resource busy or locked`（重建便携版时） | `dist/ncc/build/Release/better_sqlite3.node` 被**运行中的便携版实例**（`node index.js`，常驻 3456 端口）锁定。先停止该实例再重建（`Ctrl+C` 或任务管理器结束对应 node 进程）。 |
 | 便携版 `node: command not found` | 便携版不含运行时，需系统安装 Node 18+。 |
+| 安装时 `npm warn allow-scripts` 提示 better-sqlite3 未覆盖 | 用户本地 npm 安全白名单（`allow-scripts`）拦截了 better-sqlite3 的 install 脚本。执行 `npm config set allow-scripts=better-sqlite3 --location=user` 后重装；若忽略，OpenCode 数据源不可用（`server.js` 已做降级处理，不影响其他数据源）。该警告是用户环境配置，无法通过项目源码消除；`prebuild-install` 弃用警告同理（better-sqlite3 13.x 已移除但仍要求 Node 22+，本项目暂不升级）。 |
 
 ## 限制
 

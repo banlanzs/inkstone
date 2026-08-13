@@ -16,6 +16,8 @@ npx inkstone open    # 一行启动：自动开服务 + 打开浏览器
 
 或全局安装：`npm install -g inkstone`，然后 `inkstone open` / `start` / `stop` / `status`。
 
+> **注意**：若安装时出现 `allow-scripts` 关于 better-sqlite3 的警告（npm 安全白名单机制拦截其安装脚本），请先执行 `npm config set allow-scripts=better-sqlite3 --location=user` 再重装，否则 OpenCode 数据源将不可用（其余数据源不受影响）。
+
 ## 支持的数据源
 
 | 数据源 | 数据路径 |
