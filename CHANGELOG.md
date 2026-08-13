@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.0.5](https://github.com/banlanzs/inkstone/releases/tag/v0.0.5) - 2026-08-13
+
+### Added
+- 新增 DeepSeek Harness (dsh) 数据源：加载、显示、管理 `~/.dsh/sessions/` 下的 zstd 压缩会话历史（项目分组、统一列表、对话详情、搜索、统计、标签、导出、重命名/标签/收藏/软删除、终端恢复）
+- 实现 dsh 会话格式解析：Zstandard 多帧容器同步解码（需 Node ≥ 22.2）、事件流标准化、系统注入消息过滤、`session/title` 标题与 `request/header` 模型提取、usage 聚合
+- 新增 [DSH 集成文档](docs/dsh-integration.md)；README 数据源表格与功能清单更新为七数据源
+
 ## [v0.0.4](https://github.com/banlanzs/inkstone/releases/tag/v0.0.4) - 2026-08-13
 
 ### Added
