@@ -556,6 +556,12 @@ body {
 }
 .session-card .session-source.omp::before { background: #ff9ece; }
 
+.session-card .session-source.pi {
+  color: #ffd166;
+  background: rgba(255, 209, 102, 0.12);
+}
+.session-card .session-source.pi::before { background: #ffd166; }
+
 .session-card .session-id {
   margin-left: auto;
   font-family: 'SF Mono', 'Menlo', 'Monaco', 'Consolas', monospace;

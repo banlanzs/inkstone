@@ -33,6 +33,14 @@ const REASONIX_SESSION_META_DIR = path.join(REASONIX_DIR, 'session-meta');
 const OMP_DIR = path.join(os.homedir(), '.omp');
 const OMP_SESSIONS_DIR = path.join(OMP_DIR, 'agent', 'sessions');
 const OMP_SESSION_META_DIR = path.join(OMP_SESSIONS_DIR, 'session-meta');
+// pi coding agent: 会话存储在 ~/.pi/agent/sessions/<cwd编码目录>/<时间戳>_<uuid>.jsonl
+// （与 omp 同源格式；目录编码一致，可复用 decodeOmpDirName）
+const PI_DIR = path.join(os.homedir(), '.pi');
+const PI_SESSIONS_DIR = path.join(PI_DIR, 'agent', 'sessions');
+const PI_SESSION_META_DIR = path.join(PI_SESSIONS_DIR, 'session-meta');
+const INKSTONE_CACHE_DIR = path.join(os.homedir(), '.inkstone');
+const WSL_PROJECTS_CACHE_PATH = path.join(INKSTONE_CACHE_DIR, 'wsl-projects.json');
+const SESSION_META_CACHE_PATH = path.join(INKSTONE_CACHE_DIR, 'session-meta-cache.json');
 
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
@@ -41,6 +49,81 @@ app.use(express.static(path.join(__dirname, 'public')));
 // In-memory cache: keyed by absolute file path, stores { mtime, data }
 // ---------------------------------------------------------------------------
 const sessionCache = new Map();
+
+// ---------------------------------------------------------------------------
+// sessionCache 持久化：重启后仍能命中元数据缓存（避免冷启动全量重扫）
+// 写入策略：set 后标记 dirty → 2s 防抖落盘 → 进程退出时同步写入
+// ---------------------------------------------------------------------------
+const SESSION_CACHE_SAVE_DELAY = 2000;
+let sessionCacheDirty = false;
+let sessionCacheSaveTimer = null;
+
+function loadSessionMetaCache() {
+  try {
+    if (!fs.existsSync(SESSION_META_CACHE_PATH)) return;
+    const raw = fs.readFileSync(SESSION_META_CACHE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      for (const key of Object.keys(parsed)) {
+        const value = parsed[key];
+        // omp/pi 持久化时剥离了 entries（完整消息），加载后缺失需重新解析
+        if ((key.startsWith('omp:') || key.startsWith('pi:')) && value && value.data && !value.data.entries) {
+          continue;
+        }
+        // 绕过拦截器，避免恢复 1178 个条目时触发 1178 次 scheduleSessionCacheSave
+        _sessionCacheSet(key, value);
+      }
+    }
+  } catch { /* cache 文件缺失或损坏时忽略 */ }
+}
+
+function scheduleSessionCacheSave() {
+  sessionCacheDirty = true;
+  if (sessionCacheSaveTimer) clearTimeout(sessionCacheSaveTimer);
+  sessionCacheSaveTimer = setTimeout(saveSessionMetaCache, SESSION_CACHE_SAVE_DELAY);
+  if (sessionCacheSaveTimer.unref) sessionCacheSaveTimer.unref();
+}
+
+function saveSessionMetaCache() {
+  if (!sessionCacheDirty) return;
+  try {
+    if (!fs.existsSync(INKSTONE_CACHE_DIR)) {
+      fs.mkdirSync(INKSTONE_CACHE_DIR, { recursive: true });
+    }
+    const obj = {};
+    for (const [key, value] of sessionCache) {
+      // omp/pi 缓存含完整消息 entries（单个可达 6MB），持久化只存元数据
+      if ((key.startsWith('omp:') || key.startsWith('pi:')) && value && value.data) {
+        const metaOnly = Object.assign({}, value);
+        metaOnly.data = Object.assign({}, value.data);
+        delete metaOnly.data.entries;
+        obj[key] = metaOnly;
+        continue;
+      }
+      obj[key] = value;
+    }
+    fs.writeFileSync(SESSION_META_CACHE_PATH, JSON.stringify(obj));
+    sessionCacheDirty = false;
+  } catch { /* 落盘失败不影响运行 */ }
+}
+
+// 拦截 set/delete，置脏并调度防抖落盘
+const _sessionCacheSet = sessionCache.set.bind(sessionCache);
+const _sessionCacheDelete = sessionCache.delete.bind(sessionCache);
+sessionCache.set = function (key, value) {
+  _sessionCacheSet(key, value);
+  scheduleSessionCacheSave();
+  return this;
+};
+sessionCache.delete = function (key) {
+  const result = _sessionCacheDelete(key);
+  scheduleSessionCacheSave();
+  return result;
+};
+
+loadSessionMetaCache();
+process.on('exit', () => saveSessionMetaCache());
+
 
 // ---------------------------------------------------------------------------
 // XML tag stripping for user messages
@@ -489,30 +572,50 @@ function listProjectDirs() {
 }
 
 // ---------------------------------------------------------------------------
-// List Claude project directories from WSL distributions (30s TTL cache)
+// List Claude project directories from WSL distributions
+// 缓存策略：持久化到文件 + 5min 内存 TTL + 过期后后台异步刷新
 // ---------------------------------------------------------------------------
 let wslProjectDirsCache = null;
 let wslProjectDirsCacheTime = 0;
-const WSL_CACHE_TTL = 30000; // 30 seconds
+const WSL_CACHE_TTL = 300000; // 5 minutes
+let wslRefreshInProgress = false;
 
-function listWslProjectDirs() {
-  const now = Date.now();
-  if (wslProjectDirsCache && now - wslProjectDirsCacheTime < WSL_CACHE_TTL) {
-    return wslProjectDirsCache;
-  }
+function loadWslProjectsCache() {
+  try {
+    if (!fs.existsSync(WSL_PROJECTS_CACHE_PATH)) return null;
+    const raw = fs.readFileSync(WSL_PROJECTS_CACHE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.projects)) {
+      return parsed;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
 
+function saveWslProjectsCache(projects) {
+  try {
+    if (!fs.existsSync(INKSTONE_CACHE_DIR)) {
+      fs.mkdirSync(INKSTONE_CACHE_DIR, { recursive: true });
+    }
+    fs.writeFileSync(WSL_PROJECTS_CACHE_PATH, JSON.stringify({
+      timestamp: Date.now(),
+      projects,
+    }));
+  } catch { /* 落盘失败不影响运行 */ }
+}
+
+function scanWslProjects() {
   const results = [];
-
-  // List WSL distributions using wsl.exe
   let distros = [];
   try {
     const output = execSync('wsl.exe -l -q', { encoding: 'utf-16le', timeout: 5000 });
-    // wsl.exe 输出常带 BOM 和散落的 NUL 字符，需先剔除再按行拆分
     const NUL = String.fromCharCode(0);
     distros = output.split(NUL).join('').split(/\r?\n/).map(d => d.trim()).filter(Boolean);
   } catch { /* WSL not available */ }
 
   for (const distro of distros) {
+    // docker-desktop 没有 /home/ 目录，跳过节省 9P 遍历
+    if (distro === 'docker-desktop' || distro === 'docker-desktop-data') continue;
     const wslBase = `//wsl.localhost/${distro}`;
     const homeDir = path.join(wslBase, 'home');
     try {
@@ -534,10 +637,84 @@ function listWslProjectDirs() {
       }
     } catch { /* no /home/ for this distro */ }
   }
-
-  wslProjectDirsCache = results;
-  wslProjectDirsCacheTime = now;
   return results;
+}
+
+function _refreshWslCache() {
+  if (wslRefreshInProgress) return;
+  wslRefreshInProgress = true;
+  // 子进程执行扫描，主进程事件循环零阻塞（9P 遍历可达 3.8s）
+  const script = `
+    const fs = require('fs');
+    const path = require('path');
+    const os = require('os');
+    const { execSync } = require('child_process');
+    const results = [];
+    let distros = [];
+    try {
+      const output = execSync('wsl.exe -l -q', { encoding: 'utf-16le', timeout: 5000 });
+      const NUL = String.fromCharCode(0);
+      distros = output.split(NUL).join('').split(/\\r?\\n/).map(d => d.trim()).filter(Boolean);
+    } catch {}
+    for (const distro of distros) {
+      if (distro === 'docker-desktop' || distro === 'docker-desktop-data') continue;
+      const homeDir = path.join('//wsl.localhost/' + distro, 'home');
+      try {
+        const users = fs.readdirSync(homeDir, { withFileTypes: true }).filter(u => u.isDirectory());
+        for (const user of users) {
+          const projectsDir = path.join(homeDir, user.name, '.claude', 'projects');
+          try {
+            const entries = fs.readdirSync(projectsDir, { withFileTypes: true }).filter(e => e.isDirectory() && !e.name.startsWith('.'));
+            for (const entry of entries) {
+              results.push({ dirName: entry.name, dirPath: path.join(projectsDir, entry.name), distroName: distro });
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+    const cacheDir = path.join(os.homedir(), '.inkstone');
+    try {
+      if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir, { recursive: true });
+      fs.writeFileSync(path.join(cacheDir, 'wsl-projects.json'),
+        JSON.stringify({ timestamp: Date.now(), projects: results }));
+    } catch {}
+  `;
+  const child = spawn(process.execPath, ['-e', script], { stdio: 'ignore' });
+  child.on('exit', () => {
+    wslRefreshInProgress = false;
+    const fc = loadWslProjectsCache();
+    if (fc && Array.isArray(fc.projects)) {
+      wslProjectDirsCache = fc.projects;
+      wslProjectDirsCacheTime = Date.now();
+    }
+  });
+  child.on('error', () => { wslRefreshInProgress = false; });
+}
+
+function listWslProjectDirs() {
+  const now = Date.now();
+
+  // 内存缓存有效 → 直接返回
+  if (wslProjectDirsCache && now - wslProjectDirsCacheTime < WSL_CACHE_TTL) {
+    return wslProjectDirsCache;
+  }
+
+  // 尝试从文件缓存加载（冷启动时快速恢复）
+  const fileCache = loadWslProjectsCache();
+  if (fileCache && Array.isArray(fileCache.projects) && fileCache.projects.length > 0) {
+    wslProjectDirsCache = fileCache.projects;
+    wslProjectDirsCacheTime = now;
+    // 文件缓存可能有 5min 以上的延迟，在后台异步刷新使下次请求命中
+    _refreshWslCache();
+    return wslProjectDirsCache;
+  }
+
+  // 纯冷启动（无文件缓存）→ 同步扫描（不可避免，但后续请求走缓存）
+  const projects = scanWslProjects();
+  wslProjectDirsCache = projects;
+  wslProjectDirsCacheTime = now;
+  saveWslProjectsCache(projects);
+  return projects;
 }
 
 // ---------------------------------------------------------------------------
@@ -2362,6 +2539,374 @@ function findOmpSessionFile(sessionId) {
 }
 
 // ---------------------------------------------------------------------------
+// pi coding agent 数据源
+// 目录布局: ~/.pi/agent/sessions/<cwd编码目录>/<ISO时间戳>_<uuid>.jsonl
+// 文件结构（JSONL，与 omp 同源但字段有差异）：
+//   第1行  session header: {"type":"session","version":3,"id":"<uuid>","timestamp":"ISO",
+//                            "cwd":"D:\\..."}（无 title slot；显示名来自 session_info entry）
+//   之后   entries: {"type":"message|model_change|session_info|compaction|custom|...",
+//                     "id":"<8hex>","parentId":"...","timestamp":"ISO", ...}
+//   - model_change 字段为 modelId（omp 为 model）：{"type":"model_change","provider":"...","modelId":"..."}
+//   - session_info 设置会话显示名：{"type":"session_info","name":"..."}（最后一个生效）
+//   - assistant 消息自带 provider/model；usage 含 input/output/cacheRead/cacheWrite
+// ---------------------------------------------------------------------------
+
+function isPiProject(pid) {
+  return pid.startsWith('pi:');
+}
+
+/**
+ * 找 pi 会话文件：<sessions>/<项目目录>/*.jsonl（两层）。
+ * 跳过顶层非项目目录（session-meta、点开头目录）。
+ */
+function findPiJsonlFiles() {
+  const results = [];
+  try {
+    for (const projDir of fs.readdirSync(PI_SESSIONS_DIR, { withFileTypes: true })) {
+      if (!projDir.isDirectory() || projDir.name.startsWith('.') || projDir.name === 'session-meta') continue;
+      let files;
+      try {
+        files = fs.readdirSync(path.join(PI_SESSIONS_DIR, projDir.name));
+      } catch { continue; }
+      for (const f of files) {
+        if (f.endsWith('.jsonl')) {
+          results.push(path.join(PI_SESSIONS_DIR, projDir.name, f));
+        }
+      }
+    }
+  } catch { /* directory doesn't exist */ }
+  return results;
+}
+
+/**
+ * pi 会话 ID：文件名 "_" 后的 UUID 段。
+ * 如 "2026-08-13T08-38-56-357Z_019ffa46-4265-7acb-bb03-8fc5fe356a20.jsonl" -> "019ffa46-..."
+ */
+function piSessionIdFromPath(filePath) {
+  const base = path.basename(filePath, '.jsonl');
+  const idx = base.lastIndexOf('_');
+  return idx >= 0 ? base.substring(idx + 1) : base;
+}
+
+/**
+ * 读取 pi 会话头（session header + 头部 session_info），带 mtime 缓存。
+ * 返回 { id, name, timestamp, cwd }。
+ * 只读前 64KB：session_info（显示名）可能出现在文件任意位置，
+ * 完整扫描由 extractPiSessionMeta 的全量读取兜底，此处仅作列表标题的快速回退。
+ */
+function readPiSessionHead(filePath) {
+  const cacheKey = 'pi-head:' + filePath;
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return null; }
+
+  const cached = sessionCache.get(cacheKey);
+  if (cached && cached.mtime === stat.mtimeMs) return cached.data;
+
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(Math.min(65536, stat.size));
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const content = buf.toString('utf-8', 0, bytesRead);
+
+    const head = { id: null, name: null, timestamp: null, cwd: null };
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let obj;
+      try { obj = JSON.parse(line); } catch { continue; }
+      if (obj.type === 'session') {
+        head.id = obj.id || head.id;
+        head.timestamp = obj.timestamp || head.timestamp;
+        head.cwd = obj.cwd || head.cwd;
+        continue; // 头在第 1 行；继续扫描本缓冲内的 session_info（显示名）
+      }
+      if (obj.type === 'session_info' && obj.name) {
+        head.name = obj.name;
+      }
+    }
+    sessionCache.set(cacheKey, { mtime: stat.mtimeMs, data: head });
+    return head;
+  } catch { /* ignore */ }
+  return null;
+}
+
+/**
+ * pi message entry -> 内部消息格式。
+ * 与 omp 的差异：content 可为 string；assistant 自带 model；
+ * usage 字段为 input/output/cacheRead/cacheWrite（另有 reasoning/cost 忽略）。
+ */
+function piMessageToInternal(entry) {
+  const msg = entry.message;
+  const ts = entry.timestamp
+    ? new Date(entry.timestamp).toISOString()
+    : (msg.timestamp ? new Date(msg.timestamp).toISOString() : null);
+  const textOf = (blocks) => (Array.isArray(blocks) ? blocks
+    .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+    .map(b => b.text).join('\n') : '');
+
+  if (msg.role === 'user' || msg.role === 'developer') {
+    let text;
+    if (typeof msg.content === 'string') {
+      text = stripXmlTags(msg.content);
+    } else {
+      text = stripXmlTags(textOf(msg.content));
+    }
+    if (!text) return null;
+    return { type: 'user', timestamp: ts, text };
+  }
+
+  if (msg.role === 'assistant') {
+    const blocks = [];
+    for (const b of (Array.isArray(msg.content) ? msg.content : [])) {
+      if (!b) continue;
+      if (b.type === 'thinking' && b.thinking) {
+        blocks.push({ type: 'thinking', thinking: b.thinking });
+      } else if (b.type === 'text' && b.text) {
+        blocks.push({ type: 'text', text: b.text });
+      } else if (b.type === 'toolCall' && b.name) {
+        let input = b.arguments;
+        if (typeof input === 'string') {
+          try { input = JSON.parse(input); } catch { /* keep raw */ }
+        }
+        blocks.push({ type: 'tool_use', name: b.name, input: input === undefined ? null : input });
+      }
+    }
+    if (blocks.length === 0) return null;
+    const usage = msg.usage ? {
+      input_tokens: msg.usage.input || 0,
+      output_tokens: msg.usage.output || 0,
+      cache_creation_input_tokens: msg.usage.cacheWrite || 0,
+      cache_read_input_tokens: msg.usage.cacheRead || 0,
+    } : null;
+    return {
+      type: 'assistant', timestamp: ts,
+      model: msg.model || entry._model || null,
+      usage, blocks,
+    };
+  }
+
+  if (msg.role === 'toolResult') {
+    return {
+      type: 'tool', timestamp: ts,
+      name: msg.toolName || 'tool', toolCallId: msg.toolCallId || null,
+      text: textOf(msg.content) || '', isError: !!msg.isError,
+    };
+  }
+
+  if (msg.role === 'bashExecution' || msg.role === 'pythonExecution') {
+    const isBash = msg.role === 'bashExecution';
+    const label = isBash ? 'bash' : 'python';
+    let text = '';
+    if (isBash) {
+      text = (msg.command ? '$ ' + msg.command : '') + (msg.output ? '\n' + msg.output : '');
+    } else {
+      text = (msg.code ? msg.code : '') + (msg.output ? '\n' + msg.output : '');
+    }
+    return { type: 'tool', timestamp: ts, name: label, toolCallId: null, text: text || '', isError: !!msg.exitCode };
+  }
+
+  return null;
+}
+
+/**
+ * 读取 pi 会话完整数据（头 + 消息 + 统计），带缓存。供 meta 提取与消息解析复用。
+ */
+function readPiSessionData(filePath) {
+  const sessionId = piSessionIdFromPath(filePath);
+  const cacheKey = 'pi:' + filePath;
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return null; }
+
+  let sidecarMtime = 0;
+  try { sidecarMtime = fs.statSync(path.join(PI_SESSION_META_DIR, sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
+
+  const cached = sessionCache.get(cacheKey);
+  if (cached && cached.mtime === stat.mtimeMs && cached.sidecarMtime === sidecarMtime) {
+    return cached.data;
+  }
+
+  try {
+    const content = fs.readFileSync(filePath, 'utf-8');
+    const entries = [];
+    let head = { id: null, name: null, timestamp: null, cwd: null };
+    let currentModel = null;
+    let firstTs = null;
+    let lastTs = null;
+    let firstUserText = null;
+
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let obj;
+      try { obj = JSON.parse(line); } catch { continue; }
+      if (obj.type === 'session') {
+        head.id = obj.id || head.id;
+        head.timestamp = obj.timestamp || head.timestamp;
+        head.cwd = obj.cwd || head.cwd;
+        continue;
+      }
+      if (obj.type === 'session_info' && obj.name) {
+        head.name = obj.name; // 最后一个 session_info 生效（与 pi getSessionName 一致）
+        continue;
+      }
+      if (obj.type === 'model_change') {
+        // pi 字段为 modelId（omp 为 model），兼容两者
+        currentModel = obj.modelId || obj.model || currentModel;
+        continue;
+      }
+      if (obj.type === 'message' && obj.message && typeof obj.message.role === 'string') {
+        obj._model = currentModel;
+        entries.push(obj);
+        if (obj.timestamp) {
+          if (!firstTs || obj.timestamp < firstTs) firstTs = obj.timestamp;
+          if (!lastTs || obj.timestamp > lastTs) lastTs = obj.timestamp;
+        }
+        if (!firstUserText && obj.message.role === 'user') {
+          let t = '';
+          if (typeof obj.message.content === 'string') {
+            t = obj.message.content;
+          } else if (Array.isArray(obj.message.content)) {
+            t = obj.message.content
+              .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+              .map(b => b.text).join('\n');
+          }
+          t = stripXmlTags(t).trim();
+          if (t) firstUserText = t.substring(0, 100);
+        }
+      }
+    }
+
+    // Token 用量聚合（assistant usage）
+    const usageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    let messageCount = 0;
+    for (const e of entries) {
+      const m = e.message;
+      if (m.role === 'user' || m.role === 'assistant') messageCount++;
+      if (m.role === 'assistant' && m.usage) {
+        usageTotals.input += m.usage.input || 0;
+        usageTotals.output += m.usage.output || 0;
+        usageTotals.cacheRead += m.usage.cacheRead || 0;
+        usageTotals.cacheWrite += m.usage.cacheWrite || 0;
+      }
+    }
+
+    const data = {
+      head,
+      entries,
+      messageCount,
+      usageTotals,
+      model: currentModel, // 会话内最后一次 model_change 的模型
+      created: head.timestamp || (firstTs ? new Date(firstTs).toISOString() : stat.birthtime.toISOString()),
+      modified: lastTs ? new Date(lastTs).toISOString() : stat.mtime.toISOString(),
+      firstPrompt: firstUserText || null,
+    };
+    sessionCache.set(cacheKey, { mtime: stat.mtimeMs, sidecarMtime, data });
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 提取 pi 会话元数据。
+ */
+function extractPiSessionMeta(filePath, sessionId, projectPath) {
+  const data = readPiSessionData(filePath);
+  if (!data) return null;
+  const sidecar = readSidecarMeta(PI_SESSIONS_DIR, sessionId);
+  return {
+    sessionId,
+    firstPrompt: data.firstPrompt || 'No prompt',
+    customName: sidecar.customName || null,
+    displayName: sidecar.customName || data.head.name || data.firstPrompt || 'Untitled',
+    messageCount: data.messageCount,
+    created: data.created,
+    modified: data.modified,
+    gitBranch: null,
+    projectPath: projectPath || data.head.cwd || null,
+    tags: sidecar.tags || [],
+    isFavorite: sidecar.isFavorite || false,
+    isDeleted: sidecar.isDeleted || false,
+    source: 'pi',
+    model: data.model || null,
+  };
+}
+
+/**
+ * 解析 pi 会话为内部消息格式。
+ */
+function parsePiSession(filePath) {
+  const data = readPiSessionData(filePath);
+  if (!data) return { messages: [], customNameFromJsonl: null };
+  const rawMessages = [];
+  for (const entry of data.entries) {
+    const msg = piMessageToInternal(entry);
+    if (msg) rawMessages.push(msg);
+  }
+  return { messages: mergeAssistantTurns(rawMessages), customNameFromJsonl: data.head.name || null };
+}
+
+// pi 项目缓存（30 秒 TTL）
+const piProjectCache = new Map();
+let piProjectCacheTime = 0;
+const PI_CACHE_TTL = 30000;
+
+/**
+ * 列出 pi 项目（按 cwd 编码目录分组）。
+ */
+function listPiProjects() {
+  const projectMap = new Map();
+  if (!fs.existsSync(PI_SESSIONS_DIR)) return [];
+
+  for (const filePath of findPiJsonlFiles()) {
+    const head = readPiSessionHead(filePath);
+    const sessionId = piSessionIdFromPath(filePath);
+    let stat;
+    try { stat = fs.statSync(filePath); } catch { continue; }
+
+    const projDirName = path.basename(path.dirname(filePath));
+    const projectId = 'pi:' + projDirName;
+    // 项目路径优先取 session header 的 cwd（最准确），否则解码目录名（编码与 omp 相同）
+    const projectPath = (head && head.cwd) || decodeOmpDirName(projDirName) || 'unknown';
+
+    if (!projectMap.has(projectId)) {
+      projectMap.set(projectId, { projectId, projectPath, sessions: [] });
+    }
+    projectMap.get(projectId).sessions.push({
+      sessionId,
+      filePath,
+      displayName: (head && head.name) || null,
+      modified: stat.mtime.toISOString(),
+      model: null,
+    });
+  }
+  return Array.from(projectMap.values());
+}
+
+function getPiProjects() {
+  const now = Date.now();
+  if (now - piProjectCacheTime < PI_CACHE_TTL && piProjectCache.size > 0) {
+    return Array.from(piProjectCache.values());
+  }
+  const projects = listPiProjects();
+  piProjectCache.clear();
+  for (const p of projects) {
+    piProjectCache.set(p.projectId, p);
+  }
+  piProjectCacheTime = now;
+  return projects;
+}
+
+function findPiSessionFile(sessionId) {
+  const projects = getPiProjects();
+  for (const proj of projects) {
+    for (const sess of proj.sessions) {
+      if (sess.sessionId === sessionId) return sess.filePath;
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // 合并项目的 ID 映射：主ID -> 所有ID列表
 // ---------------------------------------------------------------------------
 const mergedProjectIds = new Map(); // 主ID -> [所有ID]
@@ -2558,6 +3103,39 @@ function getMergedProjects() {
     }
   }
   for (const [key, proj] of ompMap) {
+    projects.push(proj);
+    if (proj.ids.length > 1) {
+      mergedProjectIds.set(proj.id, proj.ids);
+    }
+  }
+
+  // pi 项目（按路径合并）
+  const piMap = new Map();
+  const piProjects = getPiProjects();
+  for (const pp of piProjects) {
+    const sessionCount = pp.sessions.filter(s => {
+      const sidecar = readSidecarMeta(PI_SESSIONS_DIR, s.sessionId);
+      return !sidecar.isDeleted;
+    }).length;
+    if (sessionCount === 0) continue;
+
+    const displayPath = normalizePath(pp.projectPath || 'unknown');
+
+    if (piMap.has(displayPath)) {
+      piMap.get(displayPath).sessionCount += sessionCount;
+      piMap.get(displayPath).ids.push(pp.projectId);
+    } else {
+      piMap.set(displayPath, {
+        id: pp.projectId,
+        ids: [pp.projectId],
+        name: displayPath,
+        shortName: displayPath,
+        sessionCount,
+        source: 'pi',
+      });
+    }
+  }
+  for (const [key, proj] of piMap) {
     projects.push(proj);
     if (proj.ids.length > 1) {
       mergedProjectIds.set(proj.id, proj.ids);
@@ -2836,6 +3414,53 @@ function buildUnifiedSessions(opts) {
     }
   }
 
+  // --- pi ---
+  if (!sourceFilter || sourceFilter === 'pi') {
+    const piProjects = getPiProjects();
+    for (const pp of piProjects) {
+      for (const sess of pp.sessions) {
+        if (lite) {
+          const sidecar = readSidecarMeta(PI_SESSIONS_DIR, sess.sessionId);
+          if (sidecar.isDeleted) continue;
+          const customName = sidecar.customName || null;
+          const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
+          allSessions.push({
+            sessionId: sess.sessionId,
+            title,
+            projectId: pp.projectId,
+            projectDir: pp.projectPath || null,
+            source: 'pi',
+            createdAt: null,
+            lastActiveAt: sess.modified || null,
+            messageCount: 0,
+            tags: sidecar.tags || [],
+            isFavorite: !!sidecar.isFavorite,
+            resumeCommand: `pi --session ${sess.sessionId}`,
+            sourcePath: sess.filePath,
+            lite: true,
+          });
+        } else {
+          const meta = extractPiSessionMeta(sess.filePath, sess.sessionId, pp.projectPath);
+          if (!meta || meta.isDeleted) continue;
+          allSessions.push({
+            sessionId: meta.sessionId,
+            title: meta.displayName,
+            projectId: pp.projectId,
+            projectDir: pp.projectPath || null,
+            source: 'pi',
+            createdAt: meta.created,
+            lastActiveAt: meta.modified,
+            messageCount: meta.messageCount,
+            tags: meta.tags,
+            isFavorite: meta.isFavorite,
+            resumeCommand: `pi --session ${meta.sessionId}`,
+            sourcePath: sess.filePath,
+          });
+        }
+      }
+    }
+  }
+
   return sortUnifiedSessions(allSessions);
 }
 
@@ -2932,6 +3557,25 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
         if (allIds.includes(op.projectId)) {
           for (const sess of op.sessions) {
             const meta = extractOmpSessionMeta(sess.filePath, sess.sessionId, op.projectPath);
+            if (!meta.isDeleted) {
+              sessions.push(meta);
+            }
+          }
+        }
+      }
+      sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
+      return res.json(sessions);
+    }
+
+    // Handle pi projects
+    if (isPiProject(pid)) {
+      const piProjects = getPiProjects();
+      const allIds = mergedProjectIds.get(pid) || [pid];
+      const sessions = [];
+      for (const pp of piProjects) {
+        if (allIds.includes(pp.projectId)) {
+          for (const sess of pp.sessions) {
+            const meta = extractPiSessionMeta(sess.filePath, sess.sessionId, pp.projectPath);
             if (!meta.isDeleted) {
               sessions.push(meta);
             }
@@ -3076,6 +3720,35 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
       });
     }
 
+    // Handle pi sessions
+    if (isPiProject(pid)) {
+      const piFile = findPiSessionFile(sid);
+      if (!piFile || !fs.existsSync(piFile)) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+
+      const { messages, customNameFromJsonl } = parsePiSession(piFile);
+      const sidecar = readSidecarMeta(PI_SESSIONS_DIR, sid);
+      const customName = sidecar.customName || customNameFromJsonl || null;
+      const tags = sidecar.tags || [];
+      const isFavorite = sidecar.isFavorite || false;
+      const piData = readPiSessionData(piFile);
+
+      return res.json({
+        source: 'pi',
+        messages,
+        model: piData && piData.model || null,
+        customName,
+        tags,
+        isFavorite,
+        fileChanges: [], // pi 不记录文件变更（Diff 视图不适用）
+        totalMessages: messages.length,
+        page: 1,
+        pageSize: messages.length,
+        totalPages: 1,
+      });
+    }
+
     // Claude sessions — find file in main directory or merged directories (including WSL)
     const sessionFile = findSessionFile(pid, sid);
     if (!sessionFile) {
@@ -3193,6 +3866,17 @@ app.post('/api/sessions/batch-meta', (req, res) => {
           for (const [key] of sessionCache) {
             if (String(key).includes(sid)) sessionCache.delete(key);
           }
+        } else if (isPiProject(pid)) {
+          existing = readSidecarMeta(PI_SESSIONS_DIR, sid);
+          if (patch.customName !== undefined) existing.customName = patch.customName;
+          if (patch.tags !== undefined) existing.tags = patch.tags;
+          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
+          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
+          existing.updatedAt = new Date().toISOString();
+          writeSidecarMeta(PI_SESSIONS_DIR, sid, existing);
+          for (const [key] of sessionCache) {
+            if (String(key).includes(sid)) sessionCache.delete(key);
+          }
         } else if (isCodexProject(pid)) {
           existing = readSidecarMeta(CODEX_SESSIONS_DIR, sid);
           if (patch.customName !== undefined) existing.customName = patch.customName;
@@ -3303,6 +3987,28 @@ app.put('/api/projects/:pid/sessions/:sid/meta', (req, res) => {
       existing.updatedAt = new Date().toISOString();
 
       writeSidecarMeta(OMP_SESSION_META_DIR, sid, existing);
+      for (const [key] of sessionCache) {
+        if (String(key).includes(sid)) sessionCache.delete(key);
+      }
+      return res.json({ ok: true, meta: existing });
+    }
+
+    // Handle pi sessions
+    if (isPiProject(pid)) {
+      const piFile = findPiSessionFile(sid);
+      if (!piFile) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+      const { customName, tags, isFavorite, isDeleted } = req.body;
+      const existing = readSidecarMeta(PI_SESSIONS_DIR, sid);
+
+      if (customName !== undefined) existing.customName = customName;
+      if (tags !== undefined) existing.tags = tags;
+      if (isFavorite !== undefined) existing.isFavorite = isFavorite;
+      if (isDeleted !== undefined) existing.isDeleted = isDeleted;
+      existing.updatedAt = new Date().toISOString();
+
+      writeSidecarMeta(PI_SESSIONS_DIR, sid, existing);
       for (const [key] of sessionCache) {
         if (String(key).includes(sid)) sessionCache.delete(key);
       }
@@ -3621,6 +4327,69 @@ app.get('/api/search', (req, res) => {
               results.push({
                 projectId: op.projectId,
                 projectName: op.projectPath,
+                sessionId: sess.sessionId,
+                sessionName: sess.displayName || sess.sessionId.substring(0, 8),
+                matchContext,
+                timestamp: obj.timestamp || null,
+              });
+              break; // 每个会话最多一条命中
+            }
+          }
+        }
+      }
+    }
+
+    // Search pi sessions
+    if (results.length < MAX_RESULTS) {
+      const piProjectsSearch = getPiProjects();
+      const targetPi = projectFilter
+        ? piProjectsSearch.filter(p => p.projectId === projectFilter)
+        : piProjectsSearch;
+
+      outerPi:
+      for (const pp of targetPi) {
+        for (const sess of pp.sessions) {
+          if (results.length >= MAX_RESULTS) break outerPi;
+
+          const piSidecar = readSidecarMeta(PI_SESSIONS_DIR, sess.sessionId);
+          if (piSidecar.isDeleted) continue;
+
+          let content;
+          try { content = fs.readFileSync(sess.filePath, 'utf-8'); } catch { continue; }
+
+          for (const line of content.split(/\r?\n/)) {
+            if (results.length >= MAX_RESULTS) break;
+            if (!line.trim()) continue;
+
+            let obj;
+            try { obj = JSON.parse(line); } catch { continue; }
+            if (obj.type !== 'message' || !obj.message || typeof obj.message.role !== 'string') continue;
+            const m = obj.message;
+            if (m.role !== 'user' && m.role !== 'assistant') continue;
+
+            let searchText = '';
+            if (Array.isArray(m.content)) {
+              searchText = m.content
+                .filter(b => b && (b.type === 'text' || b.type === 'thinking'))
+                .map(b => b.text || b.thinking || '')
+                .join('\n');
+            } else if (typeof m.content === 'string') {
+              searchText = m.content;
+            }
+            if (!searchText) continue;
+
+            const lowerText = searchText.toLowerCase();
+            const idx = lowerText.indexOf(query);
+            if (idx !== -1) {
+              const contextStart = Math.max(0, idx - 50);
+              const contextEnd = Math.min(searchText.length, idx + query.length + 50);
+              const matchContext = (contextStart > 0 ? '...' : '') +
+                searchText.substring(contextStart, contextEnd) +
+                (contextEnd < searchText.length ? '...' : '');
+
+              results.push({
+                projectId: pp.projectId,
+                projectName: pp.projectPath,
                 sessionId: sess.sessionId,
                 sessionName: sess.displayName || sess.sessionId.substring(0, 8),
                 matchContext,
@@ -4010,6 +4779,67 @@ app.get('/api/stats', (req, res) => {
       }
     }
 
+    // Aggregate pi stats（usage 挂在 assistant 消息的 usage 字段）
+    const piStatsProjects = getPiProjects();
+    const targetPiStats = projectFilter
+      ? piStatsProjects.filter(p => p.projectId === projectFilter)
+      : piStatsProjects;
+
+    for (const pp of targetPiStats) {
+      let projectInput = 0;
+      let projectOutput = 0;
+      let projectSessionCount = 0;
+
+      for (const sess of pp.sessions) {
+        const piStatsSidecar = readSidecarMeta(PI_SESSIONS_DIR, sess.sessionId);
+        if (piStatsSidecar.isDeleted) continue;
+
+        const data = readPiSessionData(sess.filePath);
+        if (!data || data.messageCount === 0) continue;
+        projectSessionCount++;
+        totalMessages += data.messageCount;
+
+        const u = data.usageTotals;
+        totalTokens.input += u.input;
+        totalTokens.output += u.output;
+        totalTokens.cacheRead += u.cacheRead;
+        totalTokens.cacheCreation += u.cacheWrite;
+        projectInput += u.input;
+        projectOutput += u.output;
+
+        // 每日聚合（按会话最后活动时间近似归属）
+        if (data.modified) {
+          const ts = new Date(data.modified);
+          if (ts >= thirtyDaysAgo) {
+            const dateStr = ts.toISOString().split('T')[0];
+            const existing = dailyMap.get(dateStr) || { input: 0, output: 0 };
+            existing.input += u.input;
+            existing.output += u.output;
+            dailyMap.set(dateStr, existing);
+          }
+        }
+
+        const model = data.model || 'pi';
+        const modelEntry = byModelMap.get(model) || { count: 0, input: 0, output: 0 };
+        modelEntry.count += 1;
+        modelEntry.input += u.input;
+        modelEntry.output += u.output;
+        byModelMap.set(model, modelEntry);
+      }
+
+      totalSessions += projectSessionCount;
+
+      if (projectInput > 0 || projectOutput > 0) {
+        byProjectMap.set(pp.projectId, {
+          projectId: pp.projectId,
+          projectName: pp.projectPath,
+          input: projectInput,
+          output: projectOutput,
+          source: 'pi',
+        });
+      }
+    }
+
     // Build daily array sorted by date
     const daily = Array.from(dailyMap.entries())
       .map(([date, vals]) => ({ date, input: vals.input, output: vals.output }))
@@ -4183,6 +5013,39 @@ app.get('/api/timeline', (req, res) => {
       }
     }
 
+    // Add pi sessions to the timeline
+    const piProjectsTimeline = getPiProjects();
+    for (const pp of piProjectsTimeline) {
+      const shortName = normalizePath(pp.projectPath);
+
+      for (const sess of pp.sessions) {
+        const meta = extractPiSessionMeta(sess.filePath, sess.sessionId, pp.projectPath);
+        if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
+
+        const dateStr = meta.created
+          ? new Date(meta.created).toISOString().split('T')[0]
+          : (meta.modified ? new Date(meta.modified).toISOString().split('T')[0] : null);
+        if (!dateStr) continue;
+
+        const sessionDate = new Date(dateStr);
+        if (sessionDate < startDate || sessionDate > endDate) continue;
+
+        if (!dayMap.has(dateStr)) {
+          dayMap.set(dateStr, { sessionCount: 0, messageCount: 0, totalTokens: 0, sessions: [] });
+        }
+        const day = dayMap.get(dateStr);
+        day.sessionCount++;
+        day.messageCount += meta.messageCount || 0;
+        day.sessions.push({
+          sessionId: sess.sessionId,
+          projectId: pp.projectId,
+          projectName: shortName,
+          title: meta.displayName || 'Untitled',
+          messageCount: meta.messageCount || 0,
+        });
+      }
+    }
+
     // Aggregate token usage per day by scanning JSONL files
     for (const { dirPath } of projectDirs) {
       let files;
@@ -4261,10 +5124,11 @@ app.get('/api/tags', (req, res) => {
       }
     }
 
-    // Reasonix / omp / Codex / OpenCode 的 sidecar 标签
+    // Reasonix / omp / pi / Codex / OpenCode 的 sidecar 标签
     const extraMetaDirs = [
       REASONIX_SESSION_META_DIR,
       OMP_SESSION_META_DIR,
+      PI_SESSION_META_DIR,
       path.join(CODEX_SESSIONS_DIR, 'session-meta'),
       OPENCODE_SESSION_META_DIR,
     ];
@@ -4485,6 +5349,49 @@ app.get('/api/prompts', (req, res) => {
       }
     }
 
+    // Add pi prompts
+    const piProjectsPrompts = getPiProjects();
+    const targetPiPrompts = projectFilter
+      ? piProjectsPrompts.filter(p => p.projectId === projectFilter)
+      : piProjectsPrompts;
+
+    for (const pp of targetPiPrompts) {
+      for (const sess of pp.sessions) {
+        if (sessionFilter && sess.sessionId !== sessionFilter) continue;
+
+        let content;
+        try { content = fs.readFileSync(sess.filePath, 'utf-8'); } catch { continue; }
+
+        for (const line of content.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          let obj;
+          try { obj = JSON.parse(line); } catch { continue; }
+
+          if (obj.type === 'message' && obj.message && obj.message.role === 'user') {
+            let text = '';
+            if (typeof obj.message.content === 'string') {
+              text = obj.message.content;
+            } else if (Array.isArray(obj.message.content)) {
+              text = obj.message.content
+                .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+                .map(b => b.text).join('\n');
+            }
+            text = text.trim();
+            if (text) {
+              allPrompts.push({
+                projectId: pp.projectId,
+                projectName: pp.projectPath,
+                sessionId: sess.sessionId,
+                sessionName: sess.displayName || sess.sessionId.substring(0, 8),
+                text,
+                timestamp: obj.timestamp || null,
+              });
+            }
+          }
+        }
+      }
+    }
+
     // Sort globally by timestamp, newest first
     allPrompts.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
 
@@ -4607,6 +5514,16 @@ app.post('/api/open-terminal', (req, res) => {
       }
       projectPath = op.projectPath;
       command = `omp --resume ${sessionId}`;
+    } else if (isPiProject(projectId)) {
+      // pi 项目：从缓存中查找项目路径
+      const piProjects = getPiProjects();
+      const pp = piProjects.find(p => p.projectId === projectId);
+      if (!pp || !pp.projectPath) {
+        return res.status(404).json({ error: 'Pi project not found' });
+      }
+      projectPath = pp.projectPath;
+      // pi 支持全局按 ID 解析（resolveSessionPath 走 SessionManager.listAll）
+      command = `pi --session ${sessionId}`;
     } else {
       // Claude 项目：查找会话文件所在的目录（支持合并项目和 WSL）
       const sessionFile = findSessionFile(projectId, sessionId);
@@ -4692,6 +5609,8 @@ app.get('/api/resume-command', (req, res) => {
       command = `reasonix --resume ${sessionId}`;
     } else if (isOmpProject(projectId)) {
       command = `omp --resume ${sessionId}`;
+    } else if (isPiProject(projectId)) {
+      command = `pi --session ${sessionId}`;
     } else {
       command = `claude --resume ${sessionId}`;
     }
@@ -4745,6 +5664,14 @@ app.get('/api/projects/:pid/export', async (req, res) => {
         const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, s.sessionId);
         return !sidecar.isDeleted;
       }).map(s => s.sessionId);
+    } else if (isPiProject(pid)) {
+      const piProjects = getPiProjects();
+      const pp = piProjects.find(p => p.projectId === pid);
+      if (!pp) return res.status(404).json({ error: 'Project not found' });
+      sessions = pp.sessions.filter(s => {
+        const sidecar = readSidecarMeta(PI_SESSIONS_DIR, s.sessionId);
+        return !sidecar.isDeleted;
+      }).map(s => s.sessionId);
     } else {
       const projectDir = path.join(PROJECTS_DIR, pid);
       if (!fs.existsSync(projectDir)) return res.status(404).json({ error: 'Project not found' });
@@ -4774,6 +5701,8 @@ app.get('/api/projects/:pid/export', async (req, res) => {
           content = buildReasonixMarkdown(sid);
         } else if (isOmpProject(pid)) {
           content = buildOmpMarkdown(sid);
+        } else if (isPiProject(pid)) {
+          content = buildPiMarkdown(sid);
         } else {
           content = buildClaudeMarkdown(pid, sid);
         }
@@ -4796,6 +5725,11 @@ app.get('/api/projects/:pid/export', async (req, res) => {
           }
         } else if (isOmpProject(pid)) {
           const filePath = findOmpSessionFile(sid);
+          if (filePath && fs.existsSync(filePath)) {
+            content = fs.readFileSync(filePath, 'utf-8');
+          }
+        } else if (isPiProject(pid)) {
+          const filePath = findPiSessionFile(sid);
           if (filePath && fs.existsSync(filePath)) {
             content = fs.readFileSync(filePath, 'utf-8');
           }
@@ -5065,6 +5999,50 @@ function buildOmpMarkdown(sid) {
   return lines.join('\n');
 }
 
+// 辅助函数：构建 pi 会话的 Markdown
+function buildPiMarkdown(sid) {
+  const filePath = findPiSessionFile(sid);
+  if (!filePath || !fs.existsSync(filePath)) return null;
+
+  const { messages, customNameFromJsonl } = parsePiSession(filePath);
+  const sidecar = readSidecarMeta(PI_SESSIONS_DIR, sid);
+  const title = sidecar.customName || customNameFromJsonl || sid;
+
+  const lines = [];
+  lines.push('# Session: ' + title);
+  lines.push('---');
+  lines.push('');
+
+  messages.forEach(function (msg) {
+    if (msg.type === 'user') {
+      lines.push('## User');
+      lines.push('');
+      lines.push(msg.text || '');
+      lines.push('');
+    } else if (msg.type === 'assistant') {
+      lines.push('## Assistant');
+      lines.push('');
+      (msg.blocks || []).forEach(function (block) {
+        if (block.type === 'text' && block.text) {
+          lines.push(block.text);
+          lines.push('');
+        } else if (block.type === 'thinking') {
+          lines.push('> *[Thinking]*: ' + (block.thinking || '').substring(0, 200) + '...');
+          lines.push('');
+        } else if (block.type === 'tool_use') {
+          lines.push('> *[Tool: ' + (block.name || 'unknown') + ']*');
+          lines.push('');
+        }
+      });
+    } else if (msg.type === 'tool') {
+      lines.push('> *[Tool: ' + (msg.name || 'tool') + ']*');
+      lines.push('');
+    }
+  });
+
+  return lines.join('\n');
+}
+
 // ===========================================================================
 // Start server
 // ===========================================================================
@@ -5082,6 +6060,9 @@ app.listen(PORT, () => {
   }
   if (fs.existsSync(OMP_SESSIONS_DIR)) {
     console.log(`Reading OMP data from: ${OMP_SESSIONS_DIR}`);
+  }
+  if (fs.existsSync(PI_SESSIONS_DIR)) {
+    console.log(`Reading Pi data from: ${PI_SESSIONS_DIR}`);
   }
   // 初始化合并项目 ID 映射
   getMergedProjects();

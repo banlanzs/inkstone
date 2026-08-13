@@ -25,12 +25,13 @@ npx inkstone open    # 一行启动：自动开服务 + 打开浏览器
 | OpenCode CLI | `~/.local/share/opencode/opencode.db`（SQLite） |
 | Reasonix (Go v1.8.1+) | `%APPDATA%\reasonix` / `~/.reasonix` |
 | Oh My PI (omp) | `~/.omp/agent/sessions/` |
+| Pi (pi coding agent) | `~/.pi/agent/sessions/` |
 
 缺失的数据源静默跳过；新数据源可通过适配层扩展。
 
 ## 功能亮点
 
-- **统一会话列表** — 五数据源聚合，按数据源分组（Claude / Codex / OpenCode / Reasonix / OMP），按项目目录归类，收藏置顶、时间分组、分支筛选
+- **统一会话列表** — 六数据源聚合，按数据源分组（Claude / Codex / OpenCode / Reasonix / OMP / Pi），按项目目录归类，收藏置顶、时间分组、分支筛选
 - **对话详情** — Markdown 渲染、可折叠 Thinking / Tool Use 块、连续 assistant 合并、分页加载
 - **搜索** — 全局全文搜索（`Cmd+K`）跨所有会话；会话内搜索（`Cmd+F`）支持正则、大小写、全字匹配
 - **Diff 视图** — LCS 逐行对齐的 Side-by-Side 文件变更对比，变更块导航，可跳回原始消息
@@ -72,7 +73,7 @@ inkstone/
 - [浏览与导航](docs/browse-and-navigate.md) · [对话详情](docs/conversation-detail.md) · [搜索](docs/search.md)
 - [Diff 视图](docs/diff-viewer.md) · [Prompt Library](docs/prompts.md) · [会话管理](docs/session-management.md)
 - [统计](docs/stats.md) · [时间线](docs/timeline.md) · [导出](docs/export.md) · [主题](docs/theme.md)
-- 数据源集成：[Codex](docs/codex-integration.md) · [OpenCode](docs/opencode-integration.md) · [Reasonix](docs/reasonix-integration.md) · [OMP](docs/omp-integration.md)
+- 数据源集成：[Codex](docs/codex-integration.md) · [OpenCode](docs/opencode-integration.md) · [Reasonix](docs/reasonix-integration.md) · [OMP](docs/omp-integration.md) · [Pi](docs/pi-integration.md)
 
 ## License
 

@@ -2,7 +2,7 @@
 
 ## 项目简介
 
-Inkstone（砚录）——本地 Web 应用，浏览、搜索与管理 AI 编程助手（Claude Code / Codex / OpenCode / Reasonix / OMP）的对话历史。直接读取本地 JSONL 会话文件（OpenCode 为 SQLite），零数据库、零配置。
+Inkstone（砚录）——本地 Web 应用，浏览、搜索与管理 AI 编程助手（Claude Code / Codex / OpenCode / Reasonix / OMP / Pi）的对话历史。直接读取本地 JSONL 会话文件（OpenCode 为 SQLite），零数据库、零配置。
 
 ## 快速开始
 
@@ -45,6 +45,7 @@ node server.js
 - [OpenCode CLI 集成](opencode-integration.md) — SQLite 读取、数据透传
 - [Reasonix CLI 集成](reasonix-integration.md) — events 权威 transcript 解析、项目路径解析
 - [Oh My PI 集成](omp-integration.md) — title slot + header + entry 流解析、usage 聚合
+- [Pi 集成](pi-integration.md) — session_info 命名、model_change(modelId)、线性分支展示、usage 聚合
 
 ### 界面定制
 
@@ -55,6 +56,7 @@ node server.js
 - [技术架构](architecture.md) — 技术栈、模块关系、数据流
 - [数据存储](data-storage.md) — JSONL 解析、sidecar 元数据、内存缓存
 - [API 参考](api-reference.md) — 11 个后端接口完整文档
+- [构建与打包](packaging.md) — 三种发布形态、pkg / 便携版构建、better-sqlite3 ABI 处理
 
 ## 技术栈
 
@@ -70,7 +72,7 @@ node server.js
 
 ```
 inkstone/
-  server.js                       # 后端：Express + 全部 API + 五数据源解析
+  server.js                       # 后端：Express + 全部 API + 六数据源解析
   bin/cli.js                      # CLI 入口
   public/
     index.html · style.css · app.js
@@ -94,7 +96,7 @@ README.md（本文件 - 根入口）
   ├── session-management.md → data-storage（sidecar 存储）
   ├── stats.md / timeline.md / prompts.md → api-reference
   │
-  └── 数据源集成（codex / opencode / reasonix / omp）
+  └── 数据源集成（codex / opencode / reasonix / omp / pi）
         → architecture / data-storage / api-reference（source 字段）
         ↔ browse-and-navigate（项目列表标识）· stats（用量统计）
 ```
