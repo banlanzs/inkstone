@@ -49,7 +49,7 @@ npx inkstone open    # 一行启动：自动开服务 + 打开浏览器
 ```
 inkstone/
   server.js              # 后端：Express + 全部 API + 五数据源解析
-  bin/cli.js             # CLI 入口（open / start / stop / status）
+  bin/cli.js             # CLI 入口（open / start / stop / status / update）
   public/                # 前端 SPA（原生 JS，无框架）
     index.html · style.css · app.js
     modules/             # router / chat-view / search / stats / features /
