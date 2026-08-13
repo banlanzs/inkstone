@@ -24,7 +24,7 @@
     "build:linux": "pkg . --targets node18-linux-x64 --output dist/inkstone-linux",
     "build:all": "pkg . --targets node18-macos-arm64,node18-macos-x64,node18-linux-x64,node18-win-x64 --output dist/inkstone",
     "vendor:native": "node scripts/vendor-native.js",
-    "build:portable": "ncc build server.js -o dist/ncc && node scripts/build-portable.js"
+    "build:portable": "ncc build -C server.js -o dist/ncc && node scripts/build-portable.js"
   },
   "pkg": {
     "assets": [

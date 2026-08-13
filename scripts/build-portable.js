@@ -23,6 +23,12 @@ console.log('Building portable package...');
 console.log('  Copying bundled files...');
 fs.cpSync(path.join(DIST_DIR, 'ncc'), PORTABLE_DIR, { recursive: true });
 
+// 1b. Always copy the static frontend from source afterwards.
+// ncc 的构建缓存可能恢复旧的 public/ 资源（例如仅修改 style.css 时），
+// 这里用源码目录做最终覆盖，保证 portable 包里的静态文件永远与源码一致。
+console.log('  Copying fresh public/ assets from source...');
+fs.cpSync(path.join(__dirname, '..', 'public'), path.join(PORTABLE_DIR, 'public'), { recursive: true });
+
 // 2. Create start scripts
 console.log('  Creating start scripts...');
 
