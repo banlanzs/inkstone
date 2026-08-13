@@ -67,7 +67,10 @@ Then open http://localhost:3456 in your browser.
 
 - Claude Code: ~/.claude/projects/
 - Codex CLI: ~/.codex/sessions/
-- OpenCode: ~/.local/share/opencode/opencode.db
+- OpenCode CLI: ~/.local/share/opencode/opencode.db (SQLite)
+- Reasonix (Go v1.8.1+): %APPDATA%\\reasonix / ~/.reasonix
+- Oh My PI (omp): ~/.omp/agent/sessions/
+- Pi (pi coding agent): ~/.pi/agent/sessions/
 `);
 
 // 4. Calculate size
