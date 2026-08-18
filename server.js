@@ -45,7 +45,275 @@ const DSH_SESSIONS_DIR = path.join(DSH_DIR, 'sessions');
 const DSH_SESSION_META_DIR = path.join(DSH_SESSIONS_DIR, 'session-meta');
 const INKSTONE_CACHE_DIR = path.join(os.homedir(), '.inkstone');
 const WSL_PROJECTS_CACHE_PATH = path.join(INKSTONE_CACHE_DIR, 'wsl-projects.json');
+const WSL_ROOTS_CACHE_PATH = path.join(INKSTONE_CACHE_DIR, 'wsl-roots.json');
 const SESSION_META_CACHE_PATH = path.join(INKSTONE_CACHE_DIR, 'session-meta-cache.json');
+
+// ---------------------------------------------------------------------------
+// Data roots: Windows host home + every user home of every WSL distribution.
+// All agent integrations (Claude/Codex/OpenCode/Reasonix/omp/pi/dsh/Gemini)
+// enumerate their directories relative to these roots, so no distro or path
+// is hardcoded.
+// ---------------------------------------------------------------------------
+const HOST_DATA_ROOT = {
+  key: 'host',
+  distroName: null,
+  userName: null,
+  linuxHome: null,
+  wsl: false,
+  homePath: os.homedir(),
+};
+
+function parseWslDistroList() {
+  if (process.platform !== 'win32') return [];
+  try {
+    const output = execSync('wsl.exe -l -q', { encoding: 'utf-16le', timeout: 5000 });
+    const NUL = String.fromCharCode(0);
+    const distros = String(output)
+      .replace(/^﻿/, '')
+      .split(NUL).join('')
+      .split(/\r?\n/)
+      .map(d => d.trim())
+      .filter(Boolean);
+    if (distros.length > 0) return distros;
+  } catch { /* wsl.exe unavailable or WSL not installed */ }
+
+  // Fallback: enumerate \wsl.localhost directly. This still discovers
+  // distros when wsl.exe is missing/stale and is the exact UNC root we read.
+  try {
+    return fs.readdirSync('//wsl.localhost', { withFileTypes: true })
+      .filter(e => e.isDirectory())
+      .map(e => e.name);
+  } catch {
+    return [];
+  }
+}
+
+function scanWslDataRoots() {
+  const roots = [];
+  const distros = parseWslDistroList();
+  for (const distro of distros) {
+    const distroBase = `//wsl.localhost/${distro}`;
+    // Normal users under /home/<user>, plus /root for root-only installs.
+    try {
+      const homeDir = `${distroBase}/home`;
+      const users = fs.readdirSync(homeDir, { withFileTypes: true })
+        .filter(u => u.isDirectory());
+      for (const user of users) {
+        roots.push({
+          key: `wsl:${distro}:${user.name}`,
+          distroName: distro,
+          userName: user.name,
+          linuxHome: `/home/${user.name}`,
+          wsl: true,
+          homePath: `${homeDir}/${user.name}`,
+        });
+      }
+    } catch { /* no /home for this distro */ }
+
+    const rootHome = `${distroBase}/root`;
+    try {
+      if (fs.statSync(rootHome).isDirectory()) {
+        roots.push({
+          key: `wsl:${distro}:root`,
+          distroName: distro,
+          userName: 'root',
+          linuxHome: '/root',
+          wsl: true,
+          homePath: rootHome,
+        });
+      }
+    } catch { /* no /root */ }
+  }
+  return roots;
+}
+
+function makeDataRoots() {
+  return [HOST_DATA_ROOT].concat(scanWslDataRoots());
+}
+
+// WSL root list cache (file + 5 min in-memory). Listing a distro's /home via
+// the 9P network path can take seconds, so it is never done per request.
+let dataRootsCache = null;
+let dataRootsCacheTime = 0;
+const DATA_ROOTS_CACHE_TTL = 300000; // 5 minutes
+let dataRootsRefreshInProgress = false;
+
+function loadWslRootsCache() {
+  try {
+    if (!fs.existsSync(WSL_ROOTS_CACHE_PATH)) return null;
+    const parsed = JSON.parse(fs.readFileSync(WSL_ROOTS_CACHE_PATH, 'utf-8'));
+    if (parsed && Array.isArray(parsed.roots)) return parsed.roots;
+  } catch { /* ignore */ }
+  return null;
+}
+
+function saveWslRootsCache(wslRoots) {
+  try {
+    if (!fs.existsSync(INKSTONE_CACHE_DIR)) {
+      fs.mkdirSync(INKSTONE_CACHE_DIR, { recursive: true });
+    }
+    // Persist only the WSL roots; the host root is always derived from os.homedir().
+    fs.writeFileSync(WSL_ROOTS_CACHE_PATH, JSON.stringify({
+      timestamp: Date.now(),
+      roots: wslRoots,
+    }));
+  } catch { /* 落盘失败不影响运行 */ }
+}
+
+function wslRootFromCached(raw) {
+  if (!raw || !raw.distroName || !raw.linuxHome) return null;
+  return {
+    key: `wsl:${raw.distroName}:${raw.userName || raw.linuxHome.split('/').pop()}`,
+    distroName: raw.distroName,
+    userName: raw.userName || raw.linuxHome.split('/').pop() || null,
+    linuxHome: raw.linuxHome,
+    wsl: true,
+    homePath: `//wsl.localhost/${raw.distroName}${raw.linuxHome}`,
+  };
+}
+
+function refreshDataRootsCache() {
+  if (dataRootsRefreshInProgress) return;
+  dataRootsRefreshInProgress = true;
+  const script = `
+    const fs = require('fs');
+    const path = require('path');
+    const os = require('os');
+    const { execSync } = require('child_process');
+    function parseWslDistroList() {
+      try {
+        const output = execSync('wsl.exe -l -q', { encoding: 'utf-16le', timeout: 5000 });
+        const NUL = String.fromCharCode(0);
+        return String(output).replace(/^﻿/, '').split(NUL).join('').split(/\r?\n/).map(d => d.trim()).filter(Boolean);
+      } catch { return []; }
+    }
+    function scanWslDataRoots() {
+      const roots = [];
+      for (const distro of parseWslDistroList()) {
+        const distroBase = '//wsl.localhost/' + distro;
+        try {
+          const homeDir = distroBase + '/home';
+          const users = fs.readdirSync(homeDir, { withFileTypes: true }).filter(u => u.isDirectory());
+          for (const user of users) {
+            roots.push({ distroName: distro, userName: user.name, linuxHome: '/home/' + user.name });
+          }
+        } catch {}
+        const rootHome = distroBase + '/root';
+        try {
+          if (fs.statSync(rootHome).isDirectory()) roots.push({ distroName: distro, userName: 'root', linuxHome: '/root' });
+        } catch {}
+      }
+      return roots;
+    }
+    const cacheDir = path.join(os.homedir(), '.inkstone');
+    try {
+      if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir, { recursive: true });
+      fs.writeFileSync(path.join(cacheDir, 'wsl-roots.json'),
+        JSON.stringify({ timestamp: Date.now(), roots: scanWslDataRoots() }));
+    } catch {}
+  `;
+  const child = spawn(process.execPath, ['-e', script], { stdio: 'ignore' });
+  child.on('exit', () => {
+    dataRootsRefreshInProgress = false;
+    const cached = loadWslRootsCache();
+    if (cached) {
+      dataRootsCache = [HOST_DATA_ROOT].concat(cached.map(wslRootFromCached).filter(Boolean));
+      dataRootsCacheTime = Date.now();
+    }
+  });
+  child.on('error', () => { dataRootsRefreshInProgress = false; });
+}
+
+function getDataRoots() {
+  const now = Date.now();
+  if (dataRootsCache && now - dataRootsCacheTime < DATA_ROOTS_CACHE_TTL) {
+    return dataRootsCache;
+  }
+
+  const cachedWsl = loadWslRootsCache();
+  if (cachedWsl && cachedWsl.length > 0) {
+    dataRootsCache = [HOST_DATA_ROOT].concat(cachedWsl.map(wslRootFromCached).filter(Boolean));
+    dataRootsCacheTime = now;
+    refreshDataRootsCache();
+    return dataRootsCache;
+  }
+
+  dataRootsCache = makeDataRoots();
+  dataRootsCacheTime = now;
+  saveWslRootsCache(dataRootsCache.filter(r => r.wsl).map(r => ({
+    distroName: r.distroName,
+    userName: r.userName,
+    linuxHome: r.linuxHome,
+  })));
+  return dataRootsCache;
+}
+
+function getDataRootByKey(key) {
+  if (!key || key === 'host') return HOST_DATA_ROOT;
+  const roots = getDataRoots();
+  return roots.find(r => r.key === key) || HOST_DATA_ROOT;
+}
+
+/** Parse a //wsl.localhost/<distro>/<linux path> display path. */
+function parseWslUncPath(p) {
+  if (!p) return null;
+  const norm = String(p).replaceAll(String.fromCharCode(92), '/');
+  const m = norm.match(/^\/\/wsl\.localhost\/([^/]+)(\/.*)$/);
+  if (!m) return null;
+  return { distroName: m[1], linuxPath: m[2] };
+}
+
+/**
+ * Resolve WSL context for a raw agent project path. Two cases:
+ *  - data comes from a WSL distro root and cwd is a plain Linux path
+ *  - data comes from the Windows host but cwd is already a UNC
+ *    //wsl.localhost/<distro>/... path (still belongs to that distro)
+ */
+function resolveWslProjectContext(rawPath, root) {
+  if (!rawPath) return null;
+  if (root && root.wsl && String(rawPath).startsWith('/') && !String(rawPath).startsWith('//')) {
+    return { distroName: root.distroName, linuxPath: rawPath };
+  }
+  return parseWslUncPath(rawPath);
+}
+
+/** Project id marker: <agent>:wsl:<distro>:<user>:<slug> */
+function makeWslProjectId(prefix, context, root, innerSlug) {
+  const distro = context && context.distroName ? context.distroName : (root && root.distroName);
+  const user = (root && root.userName) || (root && root.wsl ? 'user' : 'host');
+  return `${prefix}:wsl:${distro || 'unknown'}:${user}:${innerSlug}`;
+}
+
+/** Display label used by project filters so WSL projects are visibly marked. */
+function wslProjectDisplayPath(wslDistro, displayPath) {
+  return wslDistro ? `[wsl:${wslDistro}] ${displayPath}` : displayPath;
+}
+
+function linuxProjectPathForRoot(rawPath, root) {
+  if (root && root.wsl && typeof rawPath === 'string' &&
+      rawPath.startsWith('/') && !rawPath.startsWith('//')) {
+    return rawPath;
+  }
+  return null;
+}
+
+/** Normalize an agent-reported project/cwd path for the root it was found in. */
+function projectPathForRoot(rawPath, root) {
+  if (!rawPath) return rawPath;
+  // Only normalize a plain Linux absolute path (/home/...). UNC-style
+  // //wsl.localhost/... paths are already in Windows display form.
+  if (root && root.wsl && String(rawPath).startsWith('/') && !String(rawPath).startsWith('//')) {
+    return normalizeWslProjectPath(rawPath, root.distroName);
+  }
+  return rawPath;
+}
+
+/** Build a collision-resistant project id from a normalized path. */
+function makeProjectId(prefix, projectPath, fallback) {
+  const raw = projectPath || fallback || 'unknown';
+  const slug = normalizePath(String(raw)).replace(/[\/:]/g, '-').replace(/^-/, '');
+  return `${prefix}:${slug}`;
+}
 
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
@@ -185,10 +453,20 @@ function checkInternalContent(content) {
 }
 
 // ---------------------------------------------------------------------------
-// Read sidecar meta file for a session
+// Read sidecar meta file for a session.
+// Accepts either a project/sessions base directory (which has a session-meta
+// child, used by Claude/Codex/omp/pi/dsh) or an actual session-meta directory
+// (used by Reasonix/OpenCode).
 // ---------------------------------------------------------------------------
+function sidecarMetaPath(projectDir, sessionId) {
+  if (path.basename(projectDir) === 'session-meta') {
+    return path.join(projectDir, `${sessionId}.json`);
+  }
+  return path.join(projectDir, 'session-meta', `${sessionId}.json`);
+}
+
 function readSidecarMeta(projectDir, sessionId) {
-  const metaPath = path.join(projectDir, 'session-meta', `${sessionId}.json`);
+  const metaPath = sidecarMetaPath(projectDir, sessionId);
   try {
     if (fs.existsSync(metaPath)) {
       return JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
@@ -201,11 +479,11 @@ function readSidecarMeta(projectDir, sessionId) {
 // Write sidecar meta file for a session
 // ---------------------------------------------------------------------------
 function writeSidecarMeta(projectDir, sessionId, meta) {
-  const metaDir = path.join(projectDir, 'session-meta');
+  const metaPath = sidecarMetaPath(projectDir, sessionId);
+  const metaDir = path.dirname(metaPath);
   if (!fs.existsSync(metaDir)) {
     fs.mkdirSync(metaDir, { recursive: true });
   }
-  const metaPath = path.join(metaDir, `${sessionId}.json`);
   fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
 }
 
@@ -612,36 +890,25 @@ function saveWslProjectsCache(projects) {
 
 function scanWslProjects() {
   const results = [];
-  let distros = [];
-  try {
-    const output = execSync('wsl.exe -l -q', { encoding: 'utf-16le', timeout: 5000 });
-    const NUL = String.fromCharCode(0);
-    distros = output.split(NUL).join('').split(/\r?\n/).map(d => d.trim()).filter(Boolean);
-  } catch { /* WSL not available */ }
-
-  for (const distro of distros) {
-    // docker-desktop 没有 /home/ 目录，跳过节省 9P 遍历
-    if (distro === 'docker-desktop' || distro === 'docker-desktop-data') continue;
-    const wslBase = `//wsl.localhost/${distro}`;
-    const homeDir = path.join(wslBase, 'home');
+  // Enumerate every discovered WSL data root (all distros, all /home users,
+  // plus /root) instead of hardcoding a distro or only scanning /home.
+  for (const root of getDataRoots()) {
+    if (!root.wsl) continue;
+    const projectsDir = path.join(root.homePath, '.claude', 'projects');
     try {
-      const users = fs.readdirSync(homeDir, { withFileTypes: true })
-        .filter(u => u.isDirectory());
-      for (const user of users) {
-        const projectsDir = path.join(homeDir, user.name, '.claude', 'projects');
-        try {
-          const entries = fs.readdirSync(projectsDir, { withFileTypes: true })
-            .filter(e => e.isDirectory() && !e.name.startsWith('.'));
-          for (const entry of entries) {
-            results.push({
-              dirName: entry.name,
-              dirPath: path.join(projectsDir, entry.name),
-              distroName: distro,
-            });
-          }
-        } catch { /* no .claude/projects/ for this user */ }
+      const entries = fs.readdirSync(projectsDir, { withFileTypes: true })
+        .filter(e => e.isDirectory() && !e.name.startsWith('.'));
+      for (const entry of entries) {
+        results.push({
+          dirName: entry.name,
+          projectId: claudeProjectIdForDir(entry.name, root.distroName, root.userName, null),
+          dirPath: path.join(projectsDir, entry.name),
+          distroName: root.distroName,
+          userName: root.userName,
+          rootKey: root.key,
+        });
       }
-    } catch { /* no /home/ for this distro */ }
+    } catch { /* no .claude/projects/ for this user */ }
   }
   return results;
 }
@@ -655,28 +922,35 @@ function _refreshWslCache() {
     const path = require('path');
     const os = require('os');
     const { execSync } = require('child_process');
+    function parseWslDistroList() {
+      try {
+        const output = execSync('wsl.exe -l -q', { encoding: 'utf-16le', timeout: 5000 });
+        const NUL = String.fromCharCode(0);
+        return String(output).replace(/^\uFEFF/, '').split(NUL).join('').split(/\r?\n/).map(d => d.trim()).filter(Boolean);
+      } catch { return []; }
+    }
     const results = [];
-    let distros = [];
-    try {
-      const output = execSync('wsl.exe -l -q', { encoding: 'utf-16le', timeout: 5000 });
-      const NUL = String.fromCharCode(0);
-      distros = output.split(NUL).join('').split(/\\r?\\n/).map(d => d.trim()).filter(Boolean);
-    } catch {}
-    for (const distro of distros) {
-      if (distro === 'docker-desktop' || distro === 'docker-desktop-data') continue;
-      const homeDir = path.join('//wsl.localhost/' + distro, 'home');
+    for (const distro of parseWslDistroList()) {
+      const homeCandidates = [];
+      const homeDir = '//wsl.localhost/' + distro + '/home';
       try {
         const users = fs.readdirSync(homeDir, { withFileTypes: true }).filter(u => u.isDirectory());
-        for (const user of users) {
-          const projectsDir = path.join(homeDir, user.name, '.claude', 'projects');
-          try {
-            const entries = fs.readdirSync(projectsDir, { withFileTypes: true }).filter(e => e.isDirectory() && !e.name.startsWith('.'));
-            for (const entry of entries) {
-              results.push({ dirName: entry.name, dirPath: path.join(projectsDir, entry.name), distroName: distro });
-            }
-          } catch {}
+        for (const user of users) homeCandidates.push({ homePath: homeDir + '/' + user.name, userName: user.name });
+      } catch {}
+      try {
+        if (fs.statSync('//wsl.localhost/' + distro + '/root').isDirectory()) {
+          homeCandidates.push({ homePath: '//wsl.localhost/' + distro + '/root', userName: 'root' });
         }
       } catch {}
+      for (const home of homeCandidates) {
+        const projectsDir = path.join(home.homePath, '.claude', 'projects');
+        try {
+          const entries = fs.readdirSync(projectsDir, { withFileTypes: true }).filter(e => e.isDirectory() && !e.name.startsWith('.'));
+          for (const entry of entries) {
+            results.push({ dirName: entry.name, projectId: 'wsl:' + distro + ':' + (home.userName || 'user') + ':' + entry.name, dirPath: path.join(projectsDir, entry.name), distroName: distro, userName: home.userName });
+          }
+        } catch {}
+      }
     }
     const cacheDir = path.join(os.homedir(), '.inkstone');
     try {
@@ -723,6 +997,60 @@ function listWslProjectDirs() {
   return projects;
 }
 
+// Resolve the externally-visible Claude project id for any dir entry,
+// including host-side projects whose cwd is a \wsl.localhost path.
+function getClaudeProjectIdForEntry(entry) {
+  if (entry.projectId) return entry.projectId;
+  if (entry.distroName) {
+    return claudeProjectIdForDir(entry.dirName, entry.distroName, entry.userName, entry.projectId);
+  }
+  // Host-side Claude encodes //wsl.localhost/<distro>/... in the dir name
+  // itself (--wsl-localhost-<distro>-...). Decode and mark it without
+  // re-reading session files.
+  const decoded = entry.dirName.replace(/^-/, '/').replace(/-/g, '/');
+  const parsedDir = parseWslUncPath(decoded);
+  if (parsedDir) return `wsl:${parsedDir.distroName}:${entry.dirName}`;
+  return entry.dirName;
+}
+
+// All Claude project directories: Windows host + all WSL distro users.
+function listAllClaudeProjectDirs() {
+  return listProjectDirs().concat(listWslProjectDirs());
+}
+
+// WSL Claude project ids must be unique per distro/user; the encoded dirName
+// alone can repeat across distros (e.g. -home-user-work in Debian and Ubuntu).
+function claudeProjectIdForDir(dirName, distroName, userName, projectId) {
+  if (projectId) return projectId;
+  if (distroName) return `wsl:${distroName}:${userName || 'user'}:${dirName}`;
+  return dirName;
+}
+
+// Fallback display path when a Claude JSONL has no cwd. For WSL this becomes
+// //wsl.localhost/<distro>/<decoded linux path> instead of colliding globally.
+function claudeFallbackDisplayPath(dirName, distroName) {
+  const decoded = dirName.replace(/^-/, '/').replace(/-/g, '/');
+  if (distroName) return `//wsl.localhost/${distroName}${decoded}`;
+  return decoded;
+}
+
+// Display path for a Claude project directory. WSL cwd values are Linux
+// paths inside a distro; convert them to the Windows UNC form for display.
+function getClaudeProjectDisplayPath(dirPath, dirName) {
+  const projectPath = getProjectPath(dirPath);
+  let distro = getWslDistroFromDir(dirPath);
+  if (!distro && projectPath) {
+    const parsed = parseWslUncPath(projectPath);
+    if (parsed) distro = parsed.distroName;
+  }
+  if (projectPath) {
+    const displayPath = distro ? normalizeWslProjectPath(projectPath, distro) : projectPath;
+    return wslProjectDisplayPath(distro || null, displayPath);
+  }
+  const fallback = distro ? claudeFallbackDisplayPath(dirName, distro) : dirName.replace(/^-/, '/').replace(/-/g, '/');
+  return wslProjectDisplayPath(distro || null, fallback);
+}
+
 // ---------------------------------------------------------------------------
 // 从（已 join 的）项目目录路径中提取 WSL 发行版名，非 WSL 路径返回 null
 // e.g. \\wsl.localhost\Ubuntu-22.04\home\... -> "Ubuntu-22.04"
@@ -739,7 +1067,7 @@ function getWslDistroFromDir(dirPath) {
 // e.g. /home/banlan/db2023/rmdb -> //wsl.localhost/Ubuntu-22.04/home/banlan/db2023/rmdb
 // ---------------------------------------------------------------------------
 function normalizeWslProjectPath(linuxPath, distroName) {
-  if (linuxPath && linuxPath.startsWith('/') && distroName) {
+  if (linuxPath && linuxPath.startsWith('/') && !linuxPath.startsWith('//') && distroName) {
     return '//wsl.localhost/' + distroName + linuxPath;
   }
   return linuxPath;
@@ -786,9 +1114,9 @@ function findGeminiSessionFiles(dir) {
   return results;
 }
 
-function readGeminiProjectRoots() {
+function readGeminiProjectRoots(projectsPath) {
   try {
-    const data = JSON.parse(fs.readFileSync(GEMINI_PROJECTS_PATH, 'utf-8'));
+    const data = JSON.parse(fs.readFileSync(projectsPath || GEMINI_PROJECTS_PATH, 'utf-8'));
     return Object.keys(data.projects || {});
   } catch {
     return [];
@@ -796,17 +1124,44 @@ function readGeminiProjectRoots() {
 }
 
 function collectKnownProjectPaths() {
-  const known = new Set(readGeminiProjectRoots());
+  const known = new Set();
 
-  known.add(os.homedir());
+  for (const root of getDataRoots()) {
+    known.add(root.homePath);
+    const projectsPath = path.join(root.homePath, '.gemini', 'projects.json');
+    for (const projectPath of readGeminiProjectRoots(projectsPath)) {
+      known.add(projectPath);
+      if (root.wsl) known.add(projectPathForRoot(projectPath, root));
+    }
+  }
 
-  for (const { dirPath } of listProjectDirs()) {
-    const projectPath = getProjectPath(dirPath);
-    if (projectPath) known.add(projectPath);
+  for (const entry of listAllClaudeProjectDirs()) {
+    const projectPath = getProjectPath(entry.dirPath);
+    if (projectPath) {
+      known.add(projectPath);
+      if (entry.distroName) known.add(normalizeWslProjectPath(projectPath, entry.distroName));
+    }
   }
 
   for (const cp of getCodexProjects()) {
     if (cp.projectPath) known.add(cp.projectPath);
+    if (cp.linuxProjectPath) known.add(cp.linuxProjectPath);
+  }
+  for (const rp of getReasonixProjects()) {
+    if (rp.projectPath) known.add(rp.projectPath);
+    if (rp.linuxProjectPath) known.add(rp.linuxProjectPath);
+  }
+  for (const op of getOmpProjects()) {
+    if (op.projectPath) known.add(op.projectPath);
+    if (op.linuxProjectPath) known.add(op.linuxProjectPath);
+  }
+  for (const pp of getPiProjects()) {
+    if (pp.projectPath) known.add(pp.projectPath);
+    if (pp.linuxProjectPath) known.add(pp.linuxProjectPath);
+  }
+  for (const dp of getDshProjects()) {
+    if (dp.projectPath) known.add(dp.projectPath);
+    if (dp.linuxProjectPath) known.add(dp.linuxProjectPath);
   }
 
   return Array.from(known).sort((a, b) => b.length - a.length);
@@ -821,9 +1176,12 @@ function buildGeminiProjectPathMap(knownPaths) {
   return pathMap;
 }
 
-function resolveGeminiProjectPath(projectHash, sessionData, knownPaths, hashToPath) {
+function resolveGeminiProjectPath(projectHash, sessionData, knownPaths, hashToPath, root) {
   if (projectHash && hashToPath.has(projectHash)) {
-    return hashToPath.get(projectHash);
+    const resolved = hashToPath.get(projectHash);
+    return (root && root.wsl && String(resolved).startsWith('/'))
+      ? projectPathForRoot(resolved, root)
+      : resolved;
   }
 
   if (!sessionData || !Array.isArray(sessionData.messages)) {
@@ -839,7 +1197,11 @@ function resolveGeminiProjectPath(projectHash, sessionData, knownPaths, hashToPa
       const matchedRoot = knownPaths.find(projectPath =>
         filePath === projectPath || filePath.startsWith(projectPath + path.sep)
       );
-      if (matchedRoot) return matchedRoot;
+      if (matchedRoot) {
+        return (root && root.wsl && matchedRoot.startsWith('/'))
+          ? projectPathForRoot(matchedRoot, root)
+          : matchedRoot;
+      }
     }
   }
 
@@ -895,13 +1257,28 @@ function extractFileChanges(messages) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Codex data directories for a given data root.
+ */
+function getCodexSessionsDir(root) {
+  return path.join(root.homePath, '.codex', 'sessions');
+}
+function getCodexArchivedSessionsDir(root) {
+  return path.join(root.homePath, '.codex', 'archived_sessions');
+}
+function getCodexIndexPath(root) {
+  return path.join(root.homePath, '.codex', 'session_index.jsonl');
+}
+
+/**
  * Read the Codex session_index.jsonl to build a map of session ID -> thread_name.
  */
-function readCodexSessionIndex() {
+function readCodexSessionIndex(root) {
   const indexMap = new Map(); // id -> { thread_name, updated_at }
+  const indexRoot = root || HOST_DATA_ROOT;
+  const indexPath = getCodexIndexPath(indexRoot);
   try {
-    if (!fs.existsSync(CODEX_INDEX_PATH)) return indexMap;
-    const content = fs.readFileSync(CODEX_INDEX_PATH, 'utf-8');
+    if (!fs.existsSync(indexPath)) return indexMap;
+    const content = fs.readFileSync(indexPath, 'utf-8');
     for (const line of content.split(/\r?\n/)) {
       if (!line.trim()) continue;
       try {
@@ -1051,65 +1428,77 @@ function readCodexSessionHead(filePath) {
   return null;
 }
 
-/**
- * List Codex sessions grouped by cwd (project).
- * Returns an array of { projectId, projectPath, sessions[] }.
- * Each session: { sessionId, filePath, displayName, modified, ... }
- *
- * Scans both the active `sessions/` and the `archived_sessions/` roots. A
- * session can exist in both (the archived copy is older); the active copy wins.
- */
 function listCodexProjects() {
-  const roots = [CODEX_SESSIONS_DIR, CODEX_ARCHIVED_SESSIONS_DIR];
-  const exists = roots.filter((root) => fs.existsSync(root));
-  if (exists.length === 0) return [];
+  const projectMap = new Map();
+  const seenSessionIds = new Set(); // prefer active copy over archived (within a root)
 
-  const indexMap = readCodexSessionIndex();
-  const projectMap = new Map(); // cwd -> { sessions[] }
-  const seenSessionIds = new Set(); // prefer active copy over archived
+  for (const dataRoot of getDataRoots()) {
+    const sessionsDir = getCodexSessionsDir(dataRoot);
+    const archivedDir = getCodexArchivedSessionsDir(dataRoot);
+    const sessionRoots = [sessionsDir, archivedDir].filter((dir) => fs.existsSync(dir));
+    if (sessionRoots.length === 0) continue;
 
-  for (const root of exists) {
-    const files = findCodexJsonlFiles(root);
-    for (const filePath of files) {
-      const head = readCodexSessionHead(filePath);
-      if (!head || head.isSubagent) continue; // skip internal subagent traces
-      // Prefer the authoritative session id from session_meta; fall back to the
-      // UUID parsed from the rollout filename.
-      const sessionId = head.id || codexSessionIdFromPath(filePath);
-      if (seenSessionIds.has(sessionId)) continue; // active copy already listed
-      seenSessionIds.add(sessionId);
+    const indexMap = readCodexSessionIndex(dataRoot);
 
-      const cwd = head.cwd || 'unknown';
+    for (const root of sessionRoots) {
+      const files = findCodexJsonlFiles(root);
+      for (const filePath of files) {
+        const head = readCodexSessionHead(filePath);
+        if (!head || head.isSubagent) continue; // skip internal subagent traces
+        // Prefer the authoritative session id from session_meta; fall back to the
+        // UUID parsed from the rollout filename.
+        const sessionId = head.id || codexSessionIdFromPath(filePath);
+        if (seenSessionIds.has(sessionId)) continue; // active copy already listed
+        seenSessionIds.add(sessionId);
 
-      let stat;
-      try { stat = fs.statSync(filePath); } catch { continue; }
+        const cwd = head.cwd || 'unknown';
 
-      const indexEntry = indexMap.get(sessionId) || {};
-      const displayName = indexEntry.thread_name || null;
-      const modified = indexEntry.updated_at || stat.mtime.toISOString();
+        let stat;
+        try { stat = fs.statSync(filePath); } catch { continue; }
 
-      if (!projectMap.has(cwd)) {
-        projectMap.set(cwd, []);
+        const indexEntry = indexMap.get(sessionId) || {};
+        const displayName = indexEntry.thread_name || null;
+        const modified = indexEntry.updated_at || stat.mtime.toISOString();
+
+        // Keep the original Linux cwd for WSL resume, and expose a UNC path
+        // (//wsl.localhost/<distro>...) for display and cross-root merging.
+        const wslContext = resolveWslProjectContext(cwd, dataRoot);
+        const projectPath = projectPathForRoot(cwd, dataRoot);
+        const linuxProjectPath = wslContext ? wslContext.linuxPath : null;
+        const baseProjectId = cwd === 'unknown'
+          ? makeProjectId('codex', null, dataRoot.key)
+          : makeProjectId('codex', projectPath, dataRoot.key);
+        const projectId = wslContext
+          ? makeWslProjectId('codex', wslContext, dataRoot, baseProjectId.slice('codex:'.length))
+          : baseProjectId;
+
+        if (!projectMap.has(projectId)) {
+          projectMap.set(projectId, {
+            projectId,
+            projectPath,
+            linuxProjectPath,
+            wslDistro: wslContext ? wslContext.distroName : null,
+            rootKey: dataRoot.key,
+            sessions: [],
+          });
+        }
+        projectMap.get(projectId).sessions.push({
+          sessionId,
+          filePath,
+          displayName,
+          modified,
+          model: head ? head.model : null,
+          sidecarDir: getCodexSessionsDir(dataRoot),
+          wslDistro: wslContext ? wslContext.distroName : null,
+          linuxProjectPath,
+        });
       }
-      projectMap.get(cwd).push({
-        sessionId,
-        filePath,
-        displayName,
-        modified,
-        model: head ? head.model : null,
-      });
     }
   }
 
-  const projects = [];
-  for (const [cwd, sessions] of projectMap) {
-    // Generate a project ID that won't collide with Claude project IDs
-    const projectId = 'codex:' + cwd.replace(/\//g, '-').replace(/^-/, '');
-    projects.push({
-      projectId,
-      projectPath: cwd,
-      sessions,
-    });
+  const projects = Array.from(projectMap.values());
+  for (const project of projects) {
+    project.sessions.sort((a, b) => String(b.modified || '').localeCompare(String(a.modified || '')));
   }
   return projects;
 }
@@ -1136,12 +1525,13 @@ function getCodexProjects() {
 /**
  * Extract session metadata for a Codex session (for sessions-full listing).
  */
-function extractCodexSessionMeta(filePath, sessionId, displayName) {
+function extractCodexSessionMeta(filePath, sessionId, displayName, sidecarDir) {
   const cacheKey = 'codex:' + filePath;
   let stat;
   try { stat = fs.statSync(filePath); } catch { return null; }
 
-  const sidecarPath = path.join(CODEX_SESSIONS_DIR, 'session-meta', `${sessionId}.json`);
+  const sidecarBaseDir = sidecarDir || getCodexSessionsDir(HOST_DATA_ROOT);
+  const sidecarPath = path.join(sidecarBaseDir, 'session-meta', `${sessionId}.json`);
   let sidecarMtime = 0;
   try { sidecarMtime = fs.statSync(sidecarPath).mtimeMs; } catch { /* no sidecar */ }
 
@@ -1258,7 +1648,7 @@ function extractCodexSessionMeta(filePath, sessionId, displayName) {
     if (!created) created = stat.birthtime.toISOString();
     if (!modified) modified = stat.mtime.toISOString();
 
-    const sidecar = readSidecarMeta(CODEX_SESSIONS_DIR, sessionId);
+    const sidecar = readSidecarMeta(sidecarBaseDir, sessionId);
     const meta = {
       sessionId,
       firstPrompt: firstPrompt || 'No prompt',
@@ -1380,100 +1770,206 @@ function isCodexProject(pid) {
 }
 
 /**
- * Find the Codex JSONL file path for a given session ID.
+ * Find the Codex session record (file + sidecar root) for a given session ID.
  */
-function findCodexSessionFile(sessionId) {
+function findCodexSessionRecord(sessionId) {
   const projects = getCodexProjects();
   for (const proj of projects) {
     for (const sess of proj.sessions) {
       if (sess.sessionId === sessionId) {
-        return sess.filePath;
+        return { proj, sess };
       }
     }
   }
   return null;
 }
 
+/**
+ * Find the Codex JSONL file path for a given session ID.
+ */
+function findCodexSessionFile(sessionId) {
+  const record = findCodexSessionRecord(sessionId);
+  return record ? record.sess.filePath : null;
+}
+
 // ---------------------------------------------------------------------------
 // OpenCode SQLite database helpers
 // ---------------------------------------------------------------------------
-let opencodeDb = null;
+function getOpenCodeDbPath(root) {
+  return path.join(root.homePath, '.local', 'share', 'opencode', 'opencode.db');
+}
+function getOpenCodeSessionMetaDir(root) {
+  return path.join(root.homePath, '.local', 'share', 'opencode', 'storage', 'session-meta');
+}
 
-function getOpenCodeDb() {
-  if (opencodeDb) return opencodeDb;
-  if (!fs.existsSync(OPENCODE_DB_PATH)) return null;
+// dbPath -> readonly better-sqlite3 handle. One handle per root because each
+// WSL distro/user has its own opencode.db.
+const opencodeDbCache = new Map();
+
+function openOpenCodeDb(dbPath) {
+  if (opencodeDbCache.has(dbPath)) return opencodeDbCache.get(dbPath);
+  let db = null;
   try {
-    const Database = require('better-sqlite3');
-    opencodeDb = new Database(OPENCODE_DB_PATH, { readonly: true });
-    return opencodeDb;
+    if (fs.existsSync(dbPath)) {
+      const Database = require('better-sqlite3');
+      db = new Database(dbPath, { readonly: true });
+    }
   } catch (err) {
-    console.error('Failed to open OpenCode database:', err.message);
-    return null;
+    console.error(`Failed to open OpenCode database ${dbPath}:`, err.message);
   }
+  // Do not cache misses: a WSL distro may come online / create its db later.
+  if (db) opencodeDbCache.set(dbPath, db);
+  return db;
+}
+
+/**
+ * SQLite cannot reliably open files directly through the WSL 9P UNC path
+ * (SQLITE_BUSY on the first read). Shadow the db (+ -wal/-shm) into the local
+ * Inkstone cache whenever size/mtime changes, then open the local copy.
+ */
+function getWslOpenCodeLocalDbPath(root) {
+  const safeKey = String(root.key).replace(/[^a-zA-Z0-9_-]/g, '_');
+  return path.join(INKSTONE_CACHE_DIR, 'wsl-opencode', safeKey, 'opencode.db');
+}
+
+function syncWslOpenCodeDb(root) {
+  const remoteDb = getOpenCodeDbPath(root);
+  try {
+    if (!fs.existsSync(remoteDb)) return null;
+  } catch { return null; }
+
+  const localDb = getWslOpenCodeLocalDbPath(root);
+  const localDir = path.dirname(localDb);
+  try {
+    if (!fs.existsSync(localDir)) fs.mkdirSync(localDir, { recursive: true });
+  } catch { return null; }
+
+  const candidates = ['opencode.db', 'opencode.db-wal', 'opencode.db-shm', 'opencode.db-journal'];
+  for (const name of candidates) {
+    const remotePath = path.join(path.dirname(remoteDb), name);
+    const localPath = path.join(localDir, name);
+    try {
+      const rstat = fs.statSync(remotePath);
+      let needsCopy = false;
+      try {
+        const lstat = fs.statSync(localPath);
+        needsCopy = lstat.size !== rstat.size || lstat.mtimeMs !== rstat.mtimeMs;
+      } catch {
+        needsCopy = true;
+      }
+      if (needsCopy) {
+        // A cached readonly handle on the previous local copy would keep
+        // reading the old file pages after overwrite; close it first.
+        const staleDb = opencodeDbCache.get(localDb);
+        if (staleDb) {
+          try { staleDb.close(); } catch { /* ignore */ }
+          opencodeDbCache.delete(localDb);
+        }
+        fs.copyFileSync(remotePath, localPath);
+        const now = new Date(rstat.mtimeMs);
+        try { fs.utimesSync(localPath, now, now); } catch { /* ignore */ }
+      }
+    } catch {
+      // -wal/-shm may not exist; the main db must already exist.
+      continue;
+    }
+  }
+  return localDb;
+}
+
+function getOpenCodeDataSources() {
+  const sources = [];
+  for (const root of getDataRoots()) {
+    let dbPath;
+    if (root.wsl) {
+      dbPath = syncWslOpenCodeDb(root);
+    } else {
+      dbPath = getOpenCodeDbPath(root);
+    }
+    const db = dbPath ? openOpenCodeDb(dbPath) : null;
+    if (db) {
+      sources.push({ root, dbPath, db, sidecarDir: getOpenCodeSessionMetaDir(root) });
+    }
+  }
+  return sources;
 }
 
 function listOpenCodeProjects() {
-  const db = getOpenCodeDb();
-  if (!db) return [];
+  const projectMap = new Map();
 
-  try {
-    const sessions = db.prepare(`
-      SELECT
-        s.id as session_id,
-        s.project_id,
-        s.title,
-        s.directory,
-        s.model,
-        s.tokens_input,
-        s.tokens_output,
-        s.tokens_reasoning,
-        s.tokens_cache_read,
-        s.tokens_cache_write,
-        s.cost,
-        s.time_created,
-        s.time_updated
-      FROM session s
-      WHERE s.time_archived IS NULL
-      ORDER BY s.time_updated DESC
-    `).all();
+  for (const source of getOpenCodeDataSources()) {
+    try {
+      const sessions = source.db.prepare(`
+        SELECT
+          s.id as session_id,
+          s.project_id,
+          s.title,
+          s.directory,
+          s.model,
+          s.tokens_input,
+          s.tokens_output,
+          s.tokens_reasoning,
+          s.tokens_cache_read,
+          s.tokens_cache_write,
+          s.cost,
+          s.time_created,
+          s.time_updated
+        FROM session s
+        WHERE s.time_archived IS NULL
+        ORDER BY s.time_updated DESC
+      `).all();
 
-    const projectMap = new Map();
+      for (const sess of sessions) {
+        const rawProjectPath = sess.directory || 'unknown';
+        const wslContext = resolveWslProjectContext(rawProjectPath, source.root);
+        const projectPath = projectPathForRoot(rawProjectPath, source.root);
+        const linuxProjectPath = wslContext ? wslContext.linuxPath : null;
+        // Use directory-based project ID to avoid conflicts when multiple
+        // directories share the same project_id (e.g., 'global'). WSL paths
+        // include an explicit wsl:<distro> marker.
+        const baseProjectId = rawProjectPath === 'unknown'
+          ? makeProjectId('opencode', null, source.root.key)
+          : makeProjectId('opencode', projectPath, source.root.key);
+        const projectId = wslContext
+          ? makeWslProjectId('opencode', wslContext, source.root, baseProjectId.slice('opencode:'.length))
+          : baseProjectId;
 
-    for (const sess of sessions) {
-      const projectPath = sess.directory || 'unknown';
-      // Use directory-based project ID to avoid conflicts when multiple directories share the same project_id (e.g., 'global')
-      const projectId = 'opencode:' + projectPath.replace(/[/\\]/g, '-').replace(/^-/, '');
-      if (!projectMap.has(projectPath)) {
-        projectMap.set(projectPath, {
-          projectId,
-          projectPath,
-          sessions: [],
+        if (!projectMap.has(projectId)) {
+          projectMap.set(projectId, {
+            projectId,
+            projectPath,
+            linuxProjectPath,
+            wslDistro: wslContext ? wslContext.distroName : null,
+            rootKey: source.root.key,
+            dbPath: source.dbPath,
+            sidecarDir: source.sidecarDir,
+            sessions: [],
+          });
+        }
+
+        let modelInfo = null;
+        if (sess.model) {
+          try { modelInfo = JSON.parse(sess.model); } catch { /* ignore */ }
+        }
+
+        projectMap.get(projectId).sessions.push({
+          sessionId: sess.session_id,
+          title: sess.title,
+          model: modelInfo,
+          tokensInput: sess.tokens_input || 0,
+          tokensOutput: sess.tokens_output || 0,
+          tokensReasoning: sess.tokens_reasoning || 0,
+          cost: sess.cost || 0,
+          created: new Date(sess.time_created).toISOString(),
+          modified: new Date(sess.time_updated).toISOString(),
         });
       }
-
-      let modelInfo = null;
-      if (sess.model) {
-        try { modelInfo = JSON.parse(sess.model); } catch { /* ignore */ }
-      }
-
-      projectMap.get(projectPath).sessions.push({
-        sessionId: sess.session_id,
-        title: sess.title,
-        model: modelInfo,
-        tokensInput: sess.tokens_input || 0,
-        tokensOutput: sess.tokens_output || 0,
-        tokensReasoning: sess.tokens_reasoning || 0,
-        cost: sess.cost || 0,
-        created: new Date(sess.time_created).toISOString(),
-        modified: new Date(sess.time_updated).toISOString(),
-      });
+    } catch (err) {
+      console.error(`Failed to list OpenCode projects for ${source.dbPath}:`, err.message);
     }
-
-    return Array.from(projectMap.values());
-  } catch (err) {
-    console.error('Failed to list OpenCode projects:', err.message);
-    return [];
   }
+
+  return Array.from(projectMap.values());
 }
 
 // OpenCode project cache
@@ -1496,6 +1992,51 @@ function getOpenCodeProjects() {
 }
 
 /**
+ * Find the OpenCode project + session record that owns a session id.
+ */
+function findOpenCodeSessionRecord(sessionId) {
+  const projects = getOpenCodeProjects();
+  for (const proj of projects) {
+    for (const sess of proj.sessions) {
+      if (sess.sessionId === sessionId) return { proj, sess };
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve the sidecar directory that owns a session for writes/deletes.
+ * Returns the value expected by readSidecarMeta()/writeSidecarMeta().
+ */
+function findAgentSessionSidecarDir(source, sessionId) {
+  if (source === 'codex') {
+    const rec = findCodexSessionRecord(sessionId);
+    return rec ? rec.sess.sidecarDir : CODEX_SESSIONS_DIR;
+  }
+  if (source === 'opencode') {
+    const rec = findOpenCodeSessionRecord(sessionId);
+    return rec ? rec.proj.sidecarDir : getOpenCodeSessionMetaDir(HOST_DATA_ROOT);
+  }
+  if (source === 'reasonix') {
+    const rec = findReasonixSessionRecord(sessionId);
+    return rec ? rec.sess.sidecarDir : getReasonixSessionMetaDir(HOST_DATA_ROOT);
+  }
+  if (source === 'omp') {
+    const rec = findOmpSessionRecord(sessionId);
+    return rec ? rec.sess.sidecarDir : OMP_SESSIONS_DIR;
+  }
+  if (source === 'pi') {
+    const rec = findPiSessionRecord(sessionId);
+    return rec ? rec.sess.sidecarDir : PI_SESSIONS_DIR;
+  }
+  if (source === 'dsh') {
+    const rec = findDshSessionRecord(sessionId);
+    return rec ? rec.sess.sidecarDir : DSH_SESSIONS_DIR;
+  }
+  return null;
+}
+
+/**
  * Check if a project ID is an OpenCode project.
  */
 function isOpenCodeProject(pid) {
@@ -1505,8 +2046,9 @@ function isOpenCodeProject(pid) {
 /**
  * Read OpenCode sidecar meta for a session.
  */
-function readOpenCodeSidecarMeta(sessionId) {
-  const metaPath = path.join(OPENCODE_SESSION_META_DIR, sessionId + '.json');
+function readOpenCodeSidecarMeta(sessionId, sidecarDir) {
+  const metaDir = sidecarDir || getOpenCodeSessionMetaDir(HOST_DATA_ROOT);
+  const metaPath = path.join(metaDir, sessionId + '.json');
   try {
     if (fs.existsSync(metaPath)) {
       return JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
@@ -1518,20 +2060,21 @@ function readOpenCodeSidecarMeta(sessionId) {
 /**
  * Write OpenCode sidecar meta for a session.
  */
-function writeOpenCodeSidecarMeta(sessionId, meta) {
-  if (!fs.existsSync(OPENCODE_SESSION_META_DIR)) {
-    fs.mkdirSync(OPENCODE_SESSION_META_DIR, { recursive: true });
+function writeOpenCodeSidecarMeta(sessionId, meta, sidecarDir) {
+  const metaDir = sidecarDir || getOpenCodeSessionMetaDir(HOST_DATA_ROOT);
+  if (!fs.existsSync(metaDir)) {
+    fs.mkdirSync(metaDir, { recursive: true });
   }
-  const metaPath = path.join(OPENCODE_SESSION_META_DIR, `${sessionId}.json`);
+  const metaPath = path.join(metaDir, `${sessionId}.json`);
   fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf-8');
 }
 
 /**
  * Extract session metadata for an OpenCode session (for sessions-full listing).
  */
-function extractOpenCodeSessionMeta(projectId, sessionData) {
-  const db = getOpenCodeDb();
-  const sidecar = readOpenCodeSidecarMeta(sessionData.sessionId);
+function extractOpenCodeSessionMeta(projectId, sessionData, sidecarDir, dbPath) {
+  const db = openOpenCodeDb(dbPath || getOpenCodeDbPath(HOST_DATA_ROOT));
+  const sidecar = readOpenCodeSidecarMeta(sessionData.sessionId, sidecarDir);
   const modelStr = sessionData.model ? `${sessionData.model.providerID || ''}/${sessionData.model.modelID || sessionData.model.id || ''}` : null;
 
   // Count messages from database
@@ -1567,8 +2110,8 @@ function extractOpenCodeSessionMeta(projectId, sessionData) {
 /**
  * Get OpenCode session messages from database.
  */
-function getOpenCodeSessionMessages(sessionId) {
-  const db = getOpenCodeDb();
+function getOpenCodeSessionMessages(sessionId, dbPath, sidecarDir) {
+  const db = openOpenCodeDb(dbPath || getOpenCodeDbPath(HOST_DATA_ROOT));
   if (!db) return null;
 
   try {
@@ -1618,7 +2161,7 @@ function getOpenCodeSessionMessages(sessionId) {
       try { modelInfo = JSON.parse(session.model); } catch { /* ignore */ }
     }
 
-    const sidecar = readOpenCodeSidecarMeta(sessionId);
+    const sidecar = readOpenCodeSidecarMeta(sessionId, sidecarDir);
 
     return {
       sessionId: session.id,
@@ -1717,22 +2260,40 @@ function findReasonixJsonlFiles(dir) {
 }
 
 /**
- * 读取 Reasonix 的 desktop-projects.json（桌面端维护的项目索引：topic_id -> root）。
- * 用于 workspace_root 缺失时解析项目路径。带模块级缓存。
+ * Reasonix data directories for a root. The Windows host uses %APPDATA%\reasonix,
+ * WSL roots use the Linux ~/.reasonix inside that distro.
  */
-let reasonixDesktopProjectMap = null;
-function readReasonixDesktopProjects() {
-  if (reasonixDesktopProjectMap) return reasonixDesktopProjectMap;
+function getReasonixDataDir(root) {
+  return root.wsl ? path.join(root.homePath, '.reasonix') : REASONIX_DIR;
+}
+function getReasonixProjectsDir(root) {
+  return path.join(getReasonixDataDir(root), 'projects');
+}
+function getReasonixSessionsDir(root) {
+  return path.join(getReasonixDataDir(root), 'sessions');
+}
+function getReasonixSessionMetaDir(root) {
+  return path.join(getReasonixDataDir(root), 'session-meta');
+}
+
+/**
+ * 读取 Reasonix 的 desktop-projects.json（桌面端维护的项目索引：topic_id -> root）。
+ * 用于 workspace_root 缺失时解析项目路径。按 data dir 缓存。
+ */
+const reasonixDesktopProjectCache = new Map();
+function readReasonixDesktopProjects(dataDir) {
+  const cacheKey = dataDir || getReasonixDataDir(HOST_DATA_ROOT);
+  if (reasonixDesktopProjectCache.has(cacheKey)) return reasonixDesktopProjectCache.get(cacheKey);
   const map = new Map(); // topic_id -> root
   try {
-    const data = JSON.parse(fs.readFileSync(path.join(REASONIX_DIR, 'desktop-projects.json'), 'utf-8'));
+    const data = JSON.parse(fs.readFileSync(path.join(cacheKey, 'desktop-projects.json'), 'utf-8'));
     for (const proj of (data.projects || [])) {
       for (const topic of (proj.topics || [])) {
         if (proj.root) map.set(topic, proj.root);
       }
     }
   } catch { /* ignore */ }
-  reasonixDesktopProjectMap = map;
+  reasonixDesktopProjectCache.set(cacheKey, map);
   return map;
 }
 
@@ -1961,13 +2522,14 @@ function parseReasonixMessages(filePath) {
 /**
  * 提取 Reasonix 会话元数据（带 mtime + sidecar mtime 缓存）。
  */
-function extractReasonixSessionMeta(filePath, sessionId) {
+function extractReasonixSessionMeta(filePath, sessionId, sidecarMetaDir) {
   const cacheKey = 'reasonix:' + filePath;
   let stat;
   try { stat = fs.statSync(filePath); } catch { return null; }
 
+  const metaDir = sidecarMetaDir || getReasonixSessionMetaDir(HOST_DATA_ROOT);
   let sidecarMtime = 0;
-  try { sidecarMtime = fs.statSync(path.join(REASONIX_SESSION_META_DIR, sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
+  try { sidecarMtime = fs.statSync(path.join(metaDir, sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
 
   // BranchMeta（.jsonl.meta）也参与失效：标题/模型来自该文件
   let branchMetaMtime = 0;
@@ -2015,7 +2577,7 @@ function extractReasonixSessionMeta(filePath, sessionId) {
     }
 
     const modified = lastTs ? new Date(lastTs).toISOString() : stat.mtime.toISOString();
-    const sidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sessionId);
+    const sidecar = readSidecarMeta(metaDir, sessionId);
     const topicTitle = reasonixBranchMetaField(branchMeta, 'topic_title', 'TopicTitle')
       || reasonixBranchMetaField(branchMeta, 'custom_title', 'CustomTitle');
     const branchName = reasonixBranchMetaField(branchMeta, 'name', 'Name');
@@ -2054,101 +2616,128 @@ const REASONIX_CACHE_TTL = 30000;
 
 /**
  * 列出 Reasonix 项目（按 项目目录/全局 分组）。
+ * 遍历 Windows host + 所有 WSL 发行版用户根目录。
  * 返回 [{ projectId, projectPath, sessions: [{ sessionId, filePath, displayName, modified }] }]
  */
 function listReasonixProjects() {
   const projectMap = new Map();
-  const desktopMap = readReasonixDesktopProjects();
 
-  // 1) 项目级会话: projects/<slug>/sessions/
-  try {
-    if (fs.existsSync(REASONIX_PROJECTS_DIR)) {
-      for (const slugDir of fs.readdirSync(REASONIX_PROJECTS_DIR, { withFileTypes: true })) {
-        if (!slugDir.isDirectory() || slugDir.name.startsWith('.')) continue;
-        const sessionsDir = path.join(REASONIX_PROJECTS_DIR, slugDir.name, 'sessions');
-        if (!fs.existsSync(sessionsDir)) continue;
+  for (const root of getDataRoots()) {
+    const dataDir = getReasonixDataDir(root);
+    const projectsDir = getReasonixProjectsDir(root);
+    const sessionsDir = getReasonixSessionsDir(root);
+    const metaDir = getReasonixSessionMetaDir(root);
+    const desktopMap = readReasonixDesktopProjects(dataDir);
 
-        // 先收集该目录下所有会话与各自的候选项目路径
-        const collected = [];
-        let bestPath = null;
-        for (const filePath of findReasonixJsonlFiles(sessionsDir)) {
-          const sessionId = reasonixSessionIdFromPath(filePath);
-          let stat;
-          try { stat = fs.statSync(filePath); } catch { continue; }
-          const branchMeta = readReasonixBranchMeta(filePath);
-          collected.push({ filePath, sessionId, stat, branchMeta });
-          if (!bestPath) {
-            const ws = reasonixBranchMetaField(branchMeta, 'workspace_root', 'WorkspaceRoot');
-            if (ws) bestPath = ws;
-            else if (branchMeta && desktopMap.get(branchMeta.topic_id)) bestPath = desktopMap.get(branchMeta.topic_id);
-          }
-        }
-        // 内容探测兜底（任意一个会话探测到路径即用，取最长的更稳）
-        if (!bestPath) {
-          for (const c of collected) {
-            const p = detectReasonixProjectPath(c.filePath);
-            if (p) {
-              bestPath = p;
-              break;
+    const sessionFromFile = (filePath) => {
+      const sessionId = reasonixSessionIdFromPath(filePath);
+      let stat;
+      try { stat = fs.statSync(filePath); } catch { return null; }
+      const branchMeta = readReasonixBranchMeta(filePath);
+      return {
+        sessionId,
+        filePath,
+        displayName: reasonixBranchMetaField(branchMeta, 'topic_title', 'TopicTitle')
+          || reasonixBranchMetaField(branchMeta, 'custom_title', 'CustomTitle')
+          || reasonixBranchMetaField(branchMeta, 'name', 'Name')
+          || reasonixBranchMetaField(branchMeta, 'preview', 'Preview'),
+        modified: stat.mtime.toISOString(),
+        model: reasonixBranchMetaField(branchMeta, 'model', 'Model'),
+        sidecarDir: metaDir,
+        wslDistro: root.distroName || null,
+      };
+    };
+
+    // 1) 项目级会话: projects/<slug>/sessions/
+    try {
+      if (fs.existsSync(projectsDir)) {
+        for (const slugDir of fs.readdirSync(projectsDir, { withFileTypes: true })) {
+          if (!slugDir.isDirectory() || slugDir.name.startsWith('.')) continue;
+          const projectSessionsDir = path.join(projectsDir, slugDir.name, 'sessions');
+          if (!fs.existsSync(projectSessionsDir)) continue;
+
+          // 先收集该目录下所有会话与各自的候选项目路径
+          const collected = [];
+          let bestPath = null;
+          for (const filePath of findReasonixJsonlFiles(projectSessionsDir)) {
+            const item = sessionFromFile(filePath);
+            if (!item) continue;
+            const branchMeta = readReasonixBranchMeta(filePath);
+            collected.push(item);
+            if (!bestPath) {
+              const ws = reasonixBranchMetaField(branchMeta, 'workspace_root', 'WorkspaceRoot');
+              if (ws) bestPath = ws;
+              else if (branchMeta && desktopMap.get(branchMeta.topic_id)) bestPath = desktopMap.get(branchMeta.topic_id);
             }
           }
-        }
-        const projectPath = bestPath || decodeReasonixSlug(slugDir.name);
-        const projectId = 'reasonix:' + slugDir.name;
-        if (collected.length === 0) continue;
-        const sessions = collected.map(({ filePath, sessionId, stat, branchMeta }) => ({
-          sessionId,
-          filePath,
-          displayName: reasonixBranchMetaField(branchMeta, 'topic_title', 'TopicTitle')
-            || reasonixBranchMetaField(branchMeta, 'custom_title', 'CustomTitle')
-            || reasonixBranchMetaField(branchMeta, 'name', 'Name')
-            || reasonixBranchMetaField(branchMeta, 'preview', 'Preview'),
-          modified: stat.mtime.toISOString(),
-          model: reasonixBranchMetaField(branchMeta, 'model', 'Model'),
-        }));
-        projectMap.set(projectId, { projectId, projectPath, sessions });
-      }
-    }
-  } catch { /* ignore */ }
+          // 内容探测兜底（任意一个会话探测到路径即用，取最长的更稳）
+          if (!bestPath) {
+            for (const c of collected) {
+              const p = detectReasonixProjectPath(c.filePath);
+              if (p) {
+                bestPath = p;
+                break;
+              }
+            }
+          }
+          if (collected.length === 0) continue;
 
-  // 2) 全局平铺会话: sessions/ —— 按 workspace_root 细分（避免把多项目会话挂到同一项目）
-  try {
-    if (fs.existsSync(REASONIX_SESSIONS_DIR)) {
-      const globalByRoot = new Map(); // root(或 '') -> { root, sessions[] }
-      for (const filePath of findReasonixJsonlFiles(REASONIX_SESSIONS_DIR)) {
-        const sessionId = reasonixSessionIdFromPath(filePath);
-        let stat;
-        try { stat = fs.statSync(filePath); } catch { continue; }
-        const branchMeta = readReasonixBranchMeta(filePath);
-        const root = reasonixBranchMetaField(branchMeta, 'workspace_root', 'WorkspaceRoot')
-          || (branchMeta && desktopMap.get(branchMeta.topic_id))
-          || detectReasonixProjectPath(filePath);
-        const key = root || '';
-        if (!globalByRoot.has(key)) globalByRoot.set(key, { root: root || null, sessions: [] });
-        globalByRoot.get(key).sessions.push({
-          sessionId,
-          filePath,
-          displayName: reasonixBranchMetaField(branchMeta, 'topic_title', 'TopicTitle')
-            || reasonixBranchMetaField(branchMeta, 'custom_title', 'CustomTitle')
-            || reasonixBranchMetaField(branchMeta, 'name', 'Name')
-            || reasonixBranchMetaField(branchMeta, 'preview', 'Preview'),
-          modified: stat.mtime.toISOString(),
-          model: reasonixBranchMetaField(branchMeta, 'model', 'Model'),
-        });
+          const rawProjectPath = bestPath || decodeReasonixSlug(slugDir.name);
+          const wslContext = resolveWslProjectContext(rawProjectPath, root);
+          const projectPath = projectPathForRoot(rawProjectPath, root);
+          // WSL projects carry an explicit wsl:<distro> marker so identical
+          // Linux paths in two distros never collide.
+          const projectId = wslContext
+            ? makeWslProjectId('reasonix', wslContext, root, slugDir.name)
+            : 'reasonix:' + slugDir.name;
+          projectMap.set(projectId, {
+            projectId,
+            projectPath,
+            linuxProjectPath: wslContext ? wslContext.linuxPath : null,
+            wslDistro: wslContext ? wslContext.distroName : null,
+            rootKey: root.key,
+            sessions: collected,
+          });
+        }
       }
-      for (const [key, g] of globalByRoot) {
-        if (g.sessions.length === 0) continue;
-        const projectId = g.root
-          ? 'reasonix:global:' + g.root.replace(/[\\/:]/g, '-').replace(/^-/, '')
-          : 'reasonix:global';
-        projectMap.set(projectId, {
-          projectId,
-          projectPath: g.root || 'unknown',
-          sessions: g.sessions,
-        });
+    } catch { /* ignore */ }
+
+    // 2) 全局平铺会话: sessions/ —— 按 workspace_root 细分（避免把多项目会话挂到同一项目）
+    try {
+      if (fs.existsSync(sessionsDir)) {
+        const globalByRoot = new Map(); // root(或 '') -> { root, sessions[] }
+        for (const filePath of findReasonixJsonlFiles(sessionsDir)) {
+          const item = sessionFromFile(filePath);
+          if (!item) continue;
+          const branchMeta = readReasonixBranchMeta(filePath);
+          const rawRoot = reasonixBranchMetaField(branchMeta, 'workspace_root', 'WorkspaceRoot')
+            || (branchMeta && desktopMap.get(branchMeta.topic_id))
+            || detectReasonixProjectPath(filePath);
+          const key = rawRoot || '';
+          if (!globalByRoot.has(key)) globalByRoot.set(key, { root: rawRoot || null, sessions: [] });
+          globalByRoot.get(key).sessions.push(item);
+        }
+        for (const [key, g] of globalByRoot) {
+          if (g.sessions.length === 0) continue;
+          const wslContext = g.root ? resolveWslProjectContext(g.root, root) : null;
+          const displayPath = g.root ? projectPathForRoot(g.root, root) : 'unknown';
+          const projectId = g.root
+            ? (wslContext
+                ? `reasonix:global:wsl:${wslContext.distroName}:${normalizePath(displayPath).replace(/[\/:]/g, '-').replace(/^-/, '')}`
+                : 'reasonix:global:' + normalizePath(displayPath).replace(/[\/:]/g, '-').replace(/^-/, ''))
+            : (root.wsl ? `reasonix:global:${root.distroName}-${root.userName}` : 'reasonix:global');
+          projectMap.set(projectId, {
+            projectId,
+            projectPath: displayPath,
+            linuxProjectPath: wslContext ? wslContext.linuxPath : null,
+            wslDistro: wslContext ? wslContext.distroName : null,
+            rootKey: root.key,
+            sessions: g.sessions,
+          });
+        }
       }
-    }
-  } catch { /* ignore */ }
+    } catch { /* ignore */ }
+  }
 
   return Array.from(projectMap.values());
 }
@@ -2167,14 +2756,19 @@ function getReasonixProjects() {
   return projects;
 }
 
-function findReasonixSessionFile(sessionId) {
+function findReasonixSessionRecord(sessionId) {
   const projects = getReasonixProjects();
   for (const proj of projects) {
     for (const sess of proj.sessions) {
-      if (sess.sessionId === sessionId) return sess.filePath;
+      if (sess.sessionId === sessionId) return { proj, sess };
     }
   }
   return null;
+}
+
+function findReasonixSessionFile(sessionId) {
+  const record = findReasonixSessionRecord(sessionId);
+  return record ? record.sess.filePath : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2197,18 +2791,19 @@ function isOmpProject(pid) {
  * 跳过顶层非项目目录（session-meta、点开头目录）。
  * 子代理 artifacts 目录在第三层，天然不匹配。
  */
-function findOmpJsonlFiles() {
+function findOmpJsonlFiles(sessionsDir) {
+  const baseDir = sessionsDir || OMP_SESSIONS_DIR;
   const results = [];
   try {
-    for (const projDir of fs.readdirSync(OMP_SESSIONS_DIR, { withFileTypes: true })) {
+    for (const projDir of fs.readdirSync(baseDir, { withFileTypes: true })) {
       if (!projDir.isDirectory() || projDir.name.startsWith('.') || projDir.name === 'session-meta') continue;
       let files;
       try {
-        files = fs.readdirSync(path.join(OMP_SESSIONS_DIR, projDir.name));
+        files = fs.readdirSync(path.join(baseDir, projDir.name));
       } catch { continue; }
       for (const f of files) {
         if (f.endsWith('.jsonl')) {
-          results.push(path.join(OMP_SESSIONS_DIR, projDir.name, f));
+          results.push(path.join(baseDir, projDir.name, f));
         }
       }
     }
@@ -2273,6 +2868,22 @@ function readOmpSessionHead(filePath) {
  *   "-Documents-foo"     -> "~/Documents/foo"（home 内相对路径）
  *   "abs-<name>-<hash>"  -> null（旧哈希目录名，无法解码，用 header.cwd）
  */
+/**
+ * Root-aware omp/pi dir decoding. Linux absolute paths have no drive letter;
+ * home-relative paths must resolve against that distro's home, not os.homedir().
+ */
+function decodeOmpDirNameForRoot(name, root) {
+  if (!name) return null;
+  if (root && root.wsl) {
+    if (name.startsWith('-') && !name.startsWith('--')) {
+      return path.join(root.homePath, name.replace(/^-/, '').replace(/-/g, '/'));
+    }
+    const linuxAbs = name.match(/^--(.*)--$/);
+    if (linuxAbs) return '/' + linuxAbs[1].replace(/-/g, '/');
+  }
+  return decodeOmpDirName(name);
+}
+
 function decodeOmpDirName(name) {
   const sep = process.platform === 'win32' ? '\\' : '/';
   const absMatch = name.match(/^--([A-Za-z])--(.*)--$/);
@@ -2353,14 +2964,15 @@ function ompMessageToInternal(entry) {
 /**
  * 读取 omp 会话完整数据（头 + 消息 + 统计），带缓存。供 meta 提取与消息解析复用。
  */
-function readOmpSessionData(filePath) {
+function readOmpSessionData(filePath, sidecarDir) {
   const sessionId = ompSessionIdFromPath(filePath);
   const cacheKey = 'omp:' + filePath;
   let stat;
   try { stat = fs.statSync(filePath); } catch { return null; }
 
+  const sidecarBaseDir = sidecarDir || OMP_SESSIONS_DIR;
   let sidecarMtime = 0;
-  try { sidecarMtime = fs.statSync(path.join(OMP_SESSION_META_DIR, sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
+  try { sidecarMtime = fs.statSync(path.join(sidecarBaseDir, 'session-meta', sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
 
   const cached = sessionCache.get(cacheKey);
   if (cached && cached.mtime === stat.mtimeMs && cached.sidecarMtime === sidecarMtime) {
@@ -2446,10 +3058,10 @@ function readOmpSessionData(filePath) {
 /**
  * 提取 omp 会话元数据。
  */
-function extractOmpSessionMeta(filePath, sessionId, projectPath) {
-  const data = readOmpSessionData(filePath);
+function extractOmpSessionMeta(filePath, sessionId, projectPath, sidecarDir) {
+  const data = readOmpSessionData(filePath, sidecarDir);
   if (!data) return null;
-  const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, sessionId);
+  const sidecar = readSidecarMeta(sidecarDir || OMP_SESSIONS_DIR, sessionId);
   const headTitle = data.head.title || null;
   return {
     sessionId,
@@ -2472,8 +3084,8 @@ function extractOmpSessionMeta(filePath, sessionId, projectPath) {
 /**
  * 解析 omp 会话为内部消息格式。
  */
-function parseOmpSession(filePath) {
-  const data = readOmpSessionData(filePath);
+function parseOmpSession(filePath, sidecarDir) {
+  const data = readOmpSessionData(filePath, sidecarDir);
   if (!data) return { messages: [], customNameFromJsonl: null };
   const rawMessages = [];
   for (const entry of data.entries) {
@@ -2490,32 +3102,53 @@ const OMP_CACHE_TTL = 30000;
 
 /**
  * 列出 omp 项目（按 cwd 编码目录分组）。
+ * 遍历 Windows host + 所有 WSL 发行版用户根目录。
  */
 function listOmpProjects() {
   const projectMap = new Map();
-  if (!fs.existsSync(OMP_SESSIONS_DIR)) return [];
 
-  for (const filePath of findOmpJsonlFiles()) {
-    const head = readOmpSessionHead(filePath);
-    const sessionId = ompSessionIdFromPath(filePath);
-    let stat;
-    try { stat = fs.statSync(filePath); } catch { continue; }
+  for (const root of getDataRoots()) {
+    const sessionsDir = path.join(root.homePath, '.omp', 'agent', 'sessions');
+    if (!fs.existsSync(sessionsDir)) continue;
 
-    const projDirName = path.basename(path.dirname(filePath));
-    const projectId = 'omp:' + projDirName;
-    // 项目路径优先取 session header 的 cwd（最准确），否则解码目录名
-    const projectPath = (head && head.cwd) || decodeOmpDirName(projDirName) || 'unknown';
+    for (const filePath of findOmpJsonlFiles(sessionsDir)) {
+      const head = readOmpSessionHead(filePath);
+      const sessionId = ompSessionIdFromPath(filePath);
+      let stat;
+      try { stat = fs.statSync(filePath); } catch { continue; }
 
-    if (!projectMap.has(projectId)) {
-      projectMap.set(projectId, { projectId, projectPath, sessions: [] });
+      const projDirName = path.basename(path.dirname(filePath));
+      // 项目路径优先取 session header 的 cwd（最准确），否则解码目录名
+      const rawProjectPath = (head && head.cwd) || decodeOmpDirNameForRoot(projDirName, root) || 'unknown';
+      const wslContext = resolveWslProjectContext(rawProjectPath, root);
+      const projectPath = projectPathForRoot(rawProjectPath, root);
+      const baseProjectId = rawProjectPath === 'unknown'
+        ? makeProjectId('omp', null, root.key)
+        : makeProjectId('omp', projectPath, root.key);
+      const projectId = wslContext
+        ? makeWslProjectId('omp', wslContext, root, baseProjectId.slice('omp:'.length))
+        : baseProjectId;
+
+      if (!projectMap.has(projectId)) {
+        projectMap.set(projectId, {
+          projectId,
+          projectPath,
+          linuxProjectPath: wslContext ? wslContext.linuxPath : null,
+          wslDistro: wslContext ? wslContext.distroName : null,
+          rootKey: root.key,
+          sessions: [],
+        });
+      }
+      projectMap.get(projectId).sessions.push({
+        sessionId,
+        filePath,
+        displayName: (head && head.title) || null,
+        modified: stat.mtime.toISOString(),
+        model: null,
+        sidecarDir: sessionsDir,
+        wslDistro: wslContext ? wslContext.distroName : null,
+      });
     }
-    projectMap.get(projectId).sessions.push({
-      sessionId,
-      filePath,
-      displayName: (head && head.title) || null,
-      modified: stat.mtime.toISOString(),
-      model: null,
-    });
   }
   return Array.from(projectMap.values());
 }
@@ -2534,14 +3167,19 @@ function getOmpProjects() {
   return projects;
 }
 
-function findOmpSessionFile(sessionId) {
+function findOmpSessionRecord(sessionId) {
   const projects = getOmpProjects();
   for (const proj of projects) {
     for (const sess of proj.sessions) {
-      if (sess.sessionId === sessionId) return sess.filePath;
+      if (sess.sessionId === sessionId) return { proj, sess };
     }
   }
   return null;
+}
+
+function findOmpSessionFile(sessionId) {
+  const record = findOmpSessionRecord(sessionId);
+  return record ? record.sess.filePath : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2565,18 +3203,19 @@ function isPiProject(pid) {
  * 找 pi 会话文件：<sessions>/<项目目录>/*.jsonl（两层）。
  * 跳过顶层非项目目录（session-meta、点开头目录）。
  */
-function findPiJsonlFiles() {
+function findPiJsonlFiles(sessionsDir) {
+  const baseDir = sessionsDir || PI_SESSIONS_DIR;
   const results = [];
   try {
-    for (const projDir of fs.readdirSync(PI_SESSIONS_DIR, { withFileTypes: true })) {
+    for (const projDir of fs.readdirSync(baseDir, { withFileTypes: true })) {
       if (!projDir.isDirectory() || projDir.name.startsWith('.') || projDir.name === 'session-meta') continue;
       let files;
       try {
-        files = fs.readdirSync(path.join(PI_SESSIONS_DIR, projDir.name));
+        files = fs.readdirSync(path.join(baseDir, projDir.name));
       } catch { continue; }
       for (const f of files) {
         if (f.endsWith('.jsonl')) {
-          results.push(path.join(PI_SESSIONS_DIR, projDir.name, f));
+          results.push(path.join(baseDir, projDir.name, f));
         }
       }
     }
@@ -2717,14 +3356,15 @@ function piMessageToInternal(entry) {
 /**
  * 读取 pi 会话完整数据（头 + 消息 + 统计），带缓存。供 meta 提取与消息解析复用。
  */
-function readPiSessionData(filePath) {
+function readPiSessionData(filePath, sidecarDir) {
   const sessionId = piSessionIdFromPath(filePath);
   const cacheKey = 'pi:' + filePath;
   let stat;
   try { stat = fs.statSync(filePath); } catch { return null; }
 
+  const sidecarBaseDir = sidecarDir || PI_SESSIONS_DIR;
   let sidecarMtime = 0;
-  try { sidecarMtime = fs.statSync(path.join(PI_SESSION_META_DIR, sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
+  try { sidecarMtime = fs.statSync(path.join(sidecarBaseDir, 'session-meta', sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
 
   const cached = sessionCache.get(cacheKey);
   if (cached && cached.mtime === stat.mtimeMs && cached.sidecarMtime === sidecarMtime) {
@@ -2815,10 +3455,10 @@ function readPiSessionData(filePath) {
 /**
  * 提取 pi 会话元数据。
  */
-function extractPiSessionMeta(filePath, sessionId, projectPath) {
-  const data = readPiSessionData(filePath);
+function extractPiSessionMeta(filePath, sessionId, projectPath, sidecarDir) {
+  const data = readPiSessionData(filePath, sidecarDir);
   if (!data) return null;
-  const sidecar = readSidecarMeta(PI_SESSIONS_DIR, sessionId);
+  const sidecar = readSidecarMeta(sidecarDir || PI_SESSIONS_DIR, sessionId);
   return {
     sessionId,
     firstPrompt: data.firstPrompt || 'No prompt',
@@ -2840,8 +3480,8 @@ function extractPiSessionMeta(filePath, sessionId, projectPath) {
 /**
  * 解析 pi 会话为内部消息格式。
  */
-function parsePiSession(filePath) {
-  const data = readPiSessionData(filePath);
+function parsePiSession(filePath, sidecarDir) {
+  const data = readPiSessionData(filePath, sidecarDir);
   if (!data) return { messages: [], customNameFromJsonl: null };
   const rawMessages = [];
   for (const entry of data.entries) {
@@ -2858,32 +3498,53 @@ const PI_CACHE_TTL = 30000;
 
 /**
  * 列出 pi 项目（按 cwd 编码目录分组）。
+ * 遍历 Windows host + 所有 WSL 发行版用户根目录。
  */
 function listPiProjects() {
   const projectMap = new Map();
-  if (!fs.existsSync(PI_SESSIONS_DIR)) return [];
 
-  for (const filePath of findPiJsonlFiles()) {
-    const head = readPiSessionHead(filePath);
-    const sessionId = piSessionIdFromPath(filePath);
-    let stat;
-    try { stat = fs.statSync(filePath); } catch { continue; }
+  for (const root of getDataRoots()) {
+    const sessionsDir = path.join(root.homePath, '.pi', 'agent', 'sessions');
+    if (!fs.existsSync(sessionsDir)) continue;
 
-    const projDirName = path.basename(path.dirname(filePath));
-    const projectId = 'pi:' + projDirName;
-    // 项目路径优先取 session header 的 cwd（最准确），否则解码目录名（编码与 omp 相同）
-    const projectPath = (head && head.cwd) || decodeOmpDirName(projDirName) || 'unknown';
+    for (const filePath of findPiJsonlFiles(sessionsDir)) {
+      const head = readPiSessionHead(filePath);
+      const sessionId = piSessionIdFromPath(filePath);
+      let stat;
+      try { stat = fs.statSync(filePath); } catch { continue; }
 
-    if (!projectMap.has(projectId)) {
-      projectMap.set(projectId, { projectId, projectPath, sessions: [] });
+      const projDirName = path.basename(path.dirname(filePath));
+      // 项目路径优先取 session header 的 cwd（最准确），否则解码目录名（编码与 omp 相同）
+      const rawProjectPath = (head && head.cwd) || decodeOmpDirNameForRoot(projDirName, root) || 'unknown';
+      const wslContext = resolveWslProjectContext(rawProjectPath, root);
+      const projectPath = projectPathForRoot(rawProjectPath, root);
+      const baseProjectId = rawProjectPath === 'unknown'
+        ? makeProjectId('pi', null, root.key)
+        : makeProjectId('pi', projectPath, root.key);
+      const projectId = wslContext
+        ? makeWslProjectId('pi', wslContext, root, baseProjectId.slice('pi:'.length))
+        : baseProjectId;
+
+      if (!projectMap.has(projectId)) {
+        projectMap.set(projectId, {
+          projectId,
+          projectPath,
+          linuxProjectPath: wslContext ? wslContext.linuxPath : null,
+          wslDistro: wslContext ? wslContext.distroName : null,
+          rootKey: root.key,
+          sessions: [],
+        });
+      }
+      projectMap.get(projectId).sessions.push({
+        sessionId,
+        filePath,
+        displayName: (head && head.name) || null,
+        modified: stat.mtime.toISOString(),
+        model: null,
+        sidecarDir: sessionsDir,
+        wslDistro: wslContext ? wslContext.distroName : null,
+      });
     }
-    projectMap.get(projectId).sessions.push({
-      sessionId,
-      filePath,
-      displayName: (head && head.name) || null,
-      modified: stat.mtime.toISOString(),
-      model: null,
-    });
   }
   return Array.from(projectMap.values());
 }
@@ -2902,14 +3563,19 @@ function getPiProjects() {
   return projects;
 }
 
-function findPiSessionFile(sessionId) {
+function findPiSessionRecord(sessionId) {
   const projects = getPiProjects();
   for (const proj of projects) {
     for (const sess of proj.sessions) {
-      if (sess.sessionId === sessionId) return sess.filePath;
+      if (sess.sessionId === sessionId) return { proj, sess };
     }
   }
   return null;
+}
+
+function findPiSessionFile(sessionId) {
+  const record = findPiSessionRecord(sessionId);
+  return record ? record.sess.filePath : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -3086,14 +3752,15 @@ function dshEventToInternal(event) {
 /**
  * 读取 DSH 会话完整数据（头 + 事件 + 统计），带 mtime + sidecar mtime 缓存。
  */
-function readDshSessionData(filePath) {
+function readDshSessionData(filePath, sidecarDir) {
   const sessionId = path.basename(path.dirname(filePath));
   const cacheKey = 'dsh:' + filePath;
   let stat;
   try { stat = fs.statSync(filePath); } catch { return null; }
 
+  const sidecarBaseDir = sidecarDir || DSH_SESSIONS_DIR;
   let sidecarMtime = 0;
-  try { sidecarMtime = fs.statSync(path.join(DSH_SESSION_META_DIR, sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
+  try { sidecarMtime = fs.statSync(path.join(sidecarBaseDir, 'session-meta', sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
 
   const cached = sessionCache.get(cacheKey);
   if (cached && cached.mtime === stat.mtimeMs && cached.sidecarMtime === sidecarMtime) {
@@ -3216,10 +3883,10 @@ function readDshSessionData(filePath) {
 /**
  * 提取 DSH 会话元数据。
  */
-function extractDshSessionMeta(filePath, sessionId, projectPath) {
-  const data = readDshSessionData(filePath);
+function extractDshSessionMeta(filePath, sessionId, projectPath, sidecarDir) {
+  const data = readDshSessionData(filePath, sidecarDir);
   if (!data) return null;
-  const sidecar = readSidecarMeta(DSH_SESSIONS_DIR, sessionId);
+  const sidecar = readSidecarMeta(sidecarDir || DSH_SESSIONS_DIR, sessionId);
   return {
     sessionId,
     firstPrompt: data.firstPrompt || 'No prompt',
@@ -3242,8 +3909,8 @@ function extractDshSessionMeta(filePath, sessionId, projectPath) {
 /**
  * 解析 DSH 会话为内部消息格式。
  */
-function parseDshSession(filePath) {
-  const data = readDshSessionData(filePath);
+function parseDshSession(filePath, sidecarDir) {
+  const data = readDshSessionData(filePath, sidecarDir);
   if (!data) return { messages: [], customNameFromJsonl: null };
   const rawMessages = [];
   for (const event of data.events) {
@@ -3304,48 +3971,73 @@ const DSH_CACHE_TTL = 30000;
 /**
  * 列出 dsh 项目（按 projectKey 目录分组）。
  * projectKey 是 cwd 的有损编码（分隔符变 '-'），项目路径优先取 header.cwd。
+ * 遍历 Windows host + 所有 WSL 发行版用户根目录。
  */
 function listDshProjects() {
   const projectMap = new Map();
-  if (!DSH_HAS_ZSTD || !fs.existsSync(DSH_SESSIONS_DIR)) return [];
+  if (!DSH_HAS_ZSTD) return [];
 
-  for (const projDir of fs.readdirSync(DSH_SESSIONS_DIR, { withFileTypes: true })) {
-    if (!projDir.isDirectory() || projDir.name.startsWith('.') || projDir.name === 'session-meta') continue;
-    const projPath = path.join(DSH_SESSIONS_DIR, projDir.name);
-    let sessionDirs;
-    try {
-      sessionDirs = fs.readdirSync(projPath, { withFileTypes: true });
-    } catch { continue; }
+  for (const root of getDataRoots()) {
+    const sessionsDir = path.join(root.homePath, '.dsh', 'sessions');
+    if (!fs.existsSync(sessionsDir)) continue;
 
-    const projectId = 'dsh:' + projDir.name;
-    let projectPath = null;
-
-    for (const sessDir of sessionDirs) {
-      if (!sessDir.isDirectory() || sessDir.name.startsWith('.')) continue;
-      const sessPath = path.join(projPath, sessDir.name);
-      let files;
+    for (const projDir of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
+      if (!projDir.isDirectory() || projDir.name.startsWith('.') || projDir.name === 'session-meta') continue;
+      const projPath = path.join(sessionsDir, projDir.name);
+      let sessionDirs;
       try {
-        files = fs.readdirSync(sessPath);
+        sessionDirs = fs.readdirSync(projPath, { withFileTypes: true });
       } catch { continue; }
-      const logFile = files.find(f => f === 'session.jsonl.zstd' || f === 'session.jsonl');
-      if (!logFile) continue;
-      const filePath = path.join(sessPath, logFile);
 
-      const head = readDshSessionHead(filePath);
-      if (head && head.cwd) projectPath = projectPath || head.cwd;
+      let rawProjectPath = null;
 
-      let stat;
-      try { stat = fs.statSync(filePath); } catch { continue; }
+      const sessions = [];
+      for (const sessDir of sessionDirs) {
+        if (!sessDir.isDirectory() || sessDir.name.startsWith('.')) continue;
+        const sessPath = path.join(projPath, sessDir.name);
+        let files;
+        try {
+          files = fs.readdirSync(sessPath);
+        } catch { continue; }
+        const logFile = files.find(f => f === 'session.jsonl.zstd' || f === 'session.jsonl');
+        if (!logFile) continue;
+        const filePath = path.join(sessPath, logFile);
 
-      if (!projectMap.has(projectId)) {
-        projectMap.set(projectId, { projectId, projectPath: projectPath || 'unknown', sessions: [] });
+        const head = readDshSessionHead(filePath);
+        if (head && head.cwd) rawProjectPath = rawProjectPath || head.cwd;
+
+        let stat;
+        try { stat = fs.statSync(filePath); } catch { continue; }
+
+        sessions.push({
+          sessionId: sessDir.name,
+          filePath,
+          displayName: null, // 标题需完整读取（extractDshSessionMeta 兜底）
+          modified: stat.mtime.toISOString(),
+          model: null,
+          sidecarDir: sessionsDir,
+          wslDistro: root.distroName || null,
+        });
       }
-      projectMap.get(projectId).sessions.push({
-        sessionId: sessDir.name,
-        filePath,
-        displayName: null, // 标题需完整读取（extractDshSessionMeta 兜底）
-        modified: stat.mtime.toISOString(),
-        model: null,
+
+      if (sessions.length === 0) continue;
+      const wslContext = rawProjectPath ? resolveWslProjectContext(rawProjectPath, root) : null;
+      const projectPath = rawProjectPath
+        ? projectPathForRoot(rawProjectPath, root)
+        : 'unknown';
+      const baseProjectId = rawProjectPath
+        ? makeProjectId('dsh', projectPath, `${root.key}:${projDir.name}`)
+        : makeProjectId('dsh', null, `${root.key}:${projDir.name}`);
+      const projectId = wslContext
+        ? makeWslProjectId('dsh', wslContext, root, baseProjectId.slice('dsh:'.length))
+        : baseProjectId;
+      projectMap.set(projectId, {
+        projectId,
+        projectPath,
+        linuxProjectPath: wslContext ? wslContext.linuxPath : null,
+        wslDistro: wslContext ? wslContext.distroName : null,
+        rootKey: root.key,
+        sessions,
       });
     }
   }
@@ -3366,14 +4058,19 @@ function getDshProjects() {
   return projects;
 }
 
-function findDshSessionFile(sessionId) {
+function findDshSessionRecord(sessionId) {
   const projects = getDshProjects();
   for (const proj of projects) {
     for (const sess of proj.sessions) {
-      if (sess.sessionId === sessionId) return sess.filePath;
+      if (sess.sessionId === sessionId) return { proj, sess };
     }
   }
   return null;
+}
+
+function findDshSessionFile(sessionId) {
+  const record = findDshSessionRecord(sessionId);
+  return record ? record.sess.filePath : null;
 }
 
 function isDshProject(pid) {
@@ -3383,10 +4080,11 @@ function isDshProject(pid) {
 /**
  * dsh resume 命令：优先 tui profile（官方支持 --resume），否则退回 web profile。
  */
-function dshResumeCommand(sessionId) {
+function dshResumeCommand(sessionId, root) {
   let profiles = [];
   try {
-    profiles = fs.readdirSync(path.join(DSH_DIR, 'profiles')).filter(p => p !== 'node_modules');
+    const dshDir = (root && root.wsl) ? path.join(root.homePath, '.dsh') : DSH_DIR;
+    profiles = fs.readdirSync(path.join(dshDir, 'profiles')).filter(p => p !== 'node_modules');
   } catch { /* no profiles */ }
   if (profiles.includes('tui')) return 'dsh --profile tui --resume ' + sessionId;
   return 'dsh --profile web';
@@ -3416,45 +4114,54 @@ function getMergedProjects() {
     if (sessionCount === 0) continue;
 
     const projectPath = getProjectPath(dirPath);
+    const wslContext = parseWslUncPath(projectPath);
     const displayPath = normalizePath(projectPath || dirName.replace(/^-/, '/').replace(/-/g, '/'));
+    // Host-side Claude may still point at a \wsl.localhost path; mark it.
+    const id = wslContext ? `wsl:${wslContext.distroName}:${dirName}` : dirName;
+    const label = wslProjectDisplayPath(wslContext && wslContext.distroName, displayPath);
 
     if (claudeMap.has(displayPath)) {
       claudeMap.get(displayPath).sessionCount += sessionCount;
       claudeMap.get(displayPath).dirPaths.push(dirPath);
     } else {
       claudeMap.set(displayPath, {
-        id: dirName,
+        id,
         dirPaths: [dirPath],
-        name: displayPath,
-        shortName: displayPath,
+        name: label,
+        shortName: label,
         sessionCount,
         source: 'claude',
+        wslDistro: wslContext ? wslContext.distroName : null,
       });
     }
   }
 
   // WSL Claude 项目（规范化路径后与 Windows 项目合并）
-  for (const { dirName, dirPath, distroName } of wslProjectDirs) {
+  for (const entry of wslProjectDirs) {
+    const { dirName, dirPath, distroName, userName, projectId } = entry;
     const sessions = scanProjectSessions(dirPath);
     const sessionCount = sessions.length;
     if (sessionCount === 0) continue;
 
+    const id = claudeProjectIdForDir(dirName, distroName, userName, projectId);
     const projectPath = getProjectPath(dirPath);
     // 将 Linux 路径规范化为 Windows WSL 路径，以便与 Windows 会话合并
     const normalizedPath = projectPath ? normalizeWslProjectPath(projectPath, distroName) : null;
-    const displayPath = normalizePath(normalizedPath || dirName.replace(/^-/, '/').replace(/-/g, '/'));
+    const displayPath = normalizePath(normalizedPath || claudeFallbackDisplayPath(dirName, distroName));
+    const label = wslProjectDisplayPath(distroName, displayPath);
 
     if (claudeMap.has(displayPath)) {
       claudeMap.get(displayPath).sessionCount += sessionCount;
       claudeMap.get(displayPath).dirPaths.push(dirPath);
     } else {
       claudeMap.set(displayPath, {
-        id: dirName,
+        id,
         dirPaths: [dirPath],
-        name: displayPath,
-        shortName: displayPath,
+        name: label,
+        shortName: label,
         sessionCount,
         source: 'claude',
+        wslDistro: distroName || null,
       });
     }
   }
@@ -3471,12 +4178,13 @@ function getMergedProjects() {
   for (const cp of codexProjects) {
     var sessionCount = 0;
     for (const sess of cp.sessions) {
-      const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName);
+      const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName, sess.sidecarDir);
       if (meta && meta.messageCount > 0 && !meta.isDeleted) sessionCount++;
     }
     if (sessionCount === 0) continue;
 
     const displayPath = normalizePath(cp.projectPath || 'unknown');
+    const label = wslProjectDisplayPath(cp.wslDistro || null, displayPath);
 
     if (codexMap.has(displayPath)) {
       codexMap.get(displayPath).sessionCount += sessionCount;
@@ -3485,10 +4193,11 @@ function getMergedProjects() {
       codexMap.set(displayPath, {
         id: cp.projectId,
         ids: [cp.projectId],
-        name: displayPath,
-        shortName: displayPath,
+        name: label,
+        shortName: label,
         sessionCount,
         source: 'codex',
+        wslDistro: cp.wslDistro || null,
       });
     }
   }
@@ -3503,10 +4212,11 @@ function getMergedProjects() {
   const opencodeMap = new Map();
   const opencodeProjects = getOpenCodeProjects();
   for (const op of opencodeProjects) {
-    const sessionCount = op.sessions.filter(s => !readOpenCodeSidecarMeta(s.sessionId).isDeleted).length;
+    const sessionCount = op.sessions.filter(s => !readOpenCodeSidecarMeta(s.sessionId, op.sidecarDir).isDeleted).length;
     if (sessionCount === 0) continue;
 
     const displayPath = normalizePath(op.projectPath || 'unknown');
+    const label = wslProjectDisplayPath(op.wslDistro || null, displayPath);
 
     if (opencodeMap.has(displayPath)) {
       opencodeMap.get(displayPath).sessionCount += sessionCount;
@@ -3515,10 +4225,11 @@ function getMergedProjects() {
       opencodeMap.set(displayPath, {
         id: op.projectId,
         ids: [op.projectId],
-        name: displayPath,
-        shortName: displayPath,
+        name: label,
+        shortName: label,
         sessionCount,
         source: 'opencode',
+        wslDistro: op.wslDistro || null,
       });
     }
   }
@@ -3534,12 +4245,13 @@ function getMergedProjects() {
   const reasonixProjects = getReasonixProjects();
   for (const rp of reasonixProjects) {
     const sessionCount = rp.sessions.filter(s => {
-      const meta = extractReasonixSessionMeta(s.filePath, s.sessionId);
+      const meta = extractReasonixSessionMeta(s.filePath, s.sessionId, s.sidecarDir);
       return meta && meta.messageCount > 0 && !meta.isDeleted;
     }).length;
     if (sessionCount === 0) continue;
 
     const displayPath = normalizePath(rp.projectPath || 'unknown');
+    const label = wslProjectDisplayPath(rp.wslDistro || null, displayPath);
 
     if (reasonixMap.has(displayPath)) {
       reasonixMap.get(displayPath).sessionCount += sessionCount;
@@ -3548,10 +4260,11 @@ function getMergedProjects() {
       reasonixMap.set(displayPath, {
         id: rp.projectId,
         ids: [rp.projectId],
-        name: displayPath,
-        shortName: displayPath,
+        name: label,
+        shortName: label,
         sessionCount,
         source: 'reasonix',
+        wslDistro: rp.wslDistro || null,
       });
     }
   }
@@ -3567,12 +4280,13 @@ function getMergedProjects() {
   const ompProjects = getOmpProjects();
   for (const op of ompProjects) {
     const sessionCount = op.sessions.filter(s => {
-      const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, s.sessionId);
+      const sidecar = readSidecarMeta(s.sidecarDir || OMP_SESSION_META_DIR, s.sessionId);
       return !sidecar.isDeleted;
     }).length;
     if (sessionCount === 0) continue;
 
     const displayPath = normalizePath(op.projectPath || 'unknown');
+    const label = wslProjectDisplayPath(op.wslDistro || null, displayPath);
 
     if (ompMap.has(displayPath)) {
       ompMap.get(displayPath).sessionCount += sessionCount;
@@ -3581,10 +4295,11 @@ function getMergedProjects() {
       ompMap.set(displayPath, {
         id: op.projectId,
         ids: [op.projectId],
-        name: displayPath,
-        shortName: displayPath,
+        name: label,
+        shortName: label,
         sessionCount,
         source: 'omp',
+        wslDistro: op.wslDistro || null,
       });
     }
   }
@@ -3600,12 +4315,13 @@ function getMergedProjects() {
   const piProjects = getPiProjects();
   for (const pp of piProjects) {
     const sessionCount = pp.sessions.filter(s => {
-      const sidecar = readSidecarMeta(PI_SESSIONS_DIR, s.sessionId);
+      const sidecar = readSidecarMeta(s.sidecarDir || PI_SESSIONS_DIR, s.sessionId);
       return !sidecar.isDeleted;
     }).length;
     if (sessionCount === 0) continue;
 
     const displayPath = normalizePath(pp.projectPath || 'unknown');
+    const label = wslProjectDisplayPath(pp.wslDistro || null, displayPath);
 
     if (piMap.has(displayPath)) {
       piMap.get(displayPath).sessionCount += sessionCount;
@@ -3614,10 +4330,11 @@ function getMergedProjects() {
       piMap.set(displayPath, {
         id: pp.projectId,
         ids: [pp.projectId],
-        name: displayPath,
-        shortName: displayPath,
+        name: label,
+        shortName: label,
         sessionCount,
         source: 'pi',
+        wslDistro: pp.wslDistro || null,
       });
     }
   }
@@ -3633,12 +4350,13 @@ function getMergedProjects() {
   const dshProjects = getDshProjects();
   for (const dp of dshProjects) {
     const sessionCount = dp.sessions.filter(s => {
-      const meta = extractDshSessionMeta(s.filePath, s.sessionId, dp.projectPath);
+      const meta = extractDshSessionMeta(s.filePath, s.sessionId, dp.projectPath, s.sidecarDir);
       return meta && meta.messageCount > 0 && !meta.isDeleted;
     }).length;
     if (sessionCount === 0) continue;
 
     const displayPath = normalizePath(dp.projectPath || 'unknown');
+    const label = wslProjectDisplayPath(dp.wslDistro || null, displayPath);
 
     if (dshMap.has(displayPath)) {
       dshMap.get(displayPath).sessionCount += sessionCount;
@@ -3647,10 +4365,11 @@ function getMergedProjects() {
       dshMap.set(displayPath, {
         id: dp.projectId,
         ids: [dp.projectId],
-        name: displayPath,
-        shortName: displayPath,
+        name: label,
+        shortName: label,
         sessionCount,
         source: 'dsh',
+        wslDistro: dp.wslDistro || null,
       });
     }
   }
@@ -3702,7 +4421,9 @@ function claudeMetaToListItem(meta, dirName, dirPath, wslDistro) {
     sessionId: meta.sessionId,
     title: meta.displayName,
     projectId: dirName,
-    projectDir: meta.projectPath || null,
+    projectDir: wslDistro && meta.projectPath
+      ? normalizeWslProjectPath(meta.projectPath, wslDistro)
+      : (meta.projectPath || null),
     source: 'claude',
     createdAt: meta.created,
     lastActiveAt: meta.modified,
@@ -3732,15 +4453,20 @@ function buildUnifiedSessions(opts) {
     for (const { dirName, dirPath } of projectDirs) {
       const metas = lite ? scanProjectSessionsLite(dirPath) : scanProjectSessions(dirPath);
       for (const meta of metas) {
-        allSessions.push(claudeMetaToListItem(meta, dirName, dirPath, undefined));
+        // Host-side Claude may still point at a \wsl.localhost project;
+        // keep the same wsl:<distro> marker as sessions stored inside WSL.
+        const wslContext = parseWslUncPath(meta.projectPath);
+        const id = wslContext ? `wsl:${wslContext.distroName}:${dirName}` : dirName;
+        allSessions.push(claudeMetaToListItem(meta, id, dirPath, wslContext && wslContext.distroName || undefined));
       }
     }
     const wslDirs = listWslProjectDirs();
-    for (const { dirName, dirPath } of wslDirs) {
-      const metas = lite ? scanProjectSessionsLite(dirPath) : scanProjectSessions(dirPath);
-      const distro = getWslDistroFromDir(dirPath);
+    for (const entry of wslDirs) {
+      const metas = lite ? scanProjectSessionsLite(entry.dirPath) : scanProjectSessions(entry.dirPath);
+      const distro = entry.distroName || getWslDistroFromDir(entry.dirPath);
+      const id = claudeProjectIdForDir(entry.dirName, entry.distroName, entry.userName, entry.projectId);
       for (const meta of metas) {
-        allSessions.push(claudeMetaToListItem(meta, dirName, dirPath, distro || undefined));
+        allSessions.push(claudeMetaToListItem(meta, id, entry.dirPath, distro || undefined));
       }
     }
   }
@@ -3751,7 +4477,7 @@ function buildUnifiedSessions(opts) {
     for (const cp of codexProjects) {
       for (const sess of cp.sessions) {
         if (lite) {
-          const sidecar = readSidecarMeta(CODEX_SESSIONS_DIR, sess.sessionId);
+          const sidecar = readSidecarMeta(sess.sidecarDir || CODEX_SESSIONS_DIR, sess.sessionId);
           if (sidecar.isDeleted) continue;
           const customName = sidecar.customName || null;
           const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
@@ -3761,6 +4487,7 @@ function buildUnifiedSessions(opts) {
             projectId: cp.projectId,
             projectDir: cp.projectPath || null,
             source: 'codex',
+            wslDistro: cp.wslDistro || null,
             createdAt: null,
             lastActiveAt: sess.modified || null,
             messageCount: 0,
@@ -3771,7 +4498,7 @@ function buildUnifiedSessions(opts) {
             lite: true,
           });
         } else {
-          const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName);
+          const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName, sess.sidecarDir);
           if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
           allSessions.push({
             sessionId: meta.sessionId,
@@ -3779,6 +4506,7 @@ function buildUnifiedSessions(opts) {
             projectId: cp.projectId,
             projectDir: cp.projectPath || null,
             source: 'codex',
+            wslDistro: cp.wslDistro || null,
             createdAt: meta.created,
             lastActiveAt: meta.modified,
             messageCount: meta.messageCount,
@@ -3798,7 +4526,7 @@ function buildUnifiedSessions(opts) {
     for (const op of opencodeProjects) {
       for (const sess of op.sessions) {
         if (lite) {
-          const sidecar = readOpenCodeSidecarMeta(sess.sessionId);
+          const sidecar = readOpenCodeSidecarMeta(sess.sessionId, op.sidecarDir);
           if (sidecar.isDeleted) continue;
           const customName = sidecar.customName || null;
           const title = customName || sess.title || shortSessionTitle(sess.sessionId);
@@ -3808,6 +4536,7 @@ function buildUnifiedSessions(opts) {
             projectId: op.projectId,
             projectDir: op.projectPath || null,
             source: 'opencode',
+            wslDistro: op.wslDistro || null,
             createdAt: sess.created || null,
             lastActiveAt: sess.modified || null,
             messageCount: 0,
@@ -3818,7 +4547,7 @@ function buildUnifiedSessions(opts) {
             lite: true,
           });
         } else {
-          const meta = extractOpenCodeSessionMeta(op.projectId, sess);
+          const meta = extractOpenCodeSessionMeta(op.projectId, sess, op.sidecarDir, op.dbPath);
           if (!meta || meta.isDeleted) continue;
           allSessions.push({
             sessionId: meta.sessionId,
@@ -3826,6 +4555,7 @@ function buildUnifiedSessions(opts) {
             projectId: op.projectId,
             projectDir: op.projectPath || null,
             source: 'opencode',
+            wslDistro: op.wslDistro || null,
             createdAt: meta.created,
             lastActiveAt: meta.modified,
             messageCount: meta.messageCount,
@@ -3845,7 +4575,7 @@ function buildUnifiedSessions(opts) {
     for (const rp of reasonixProjects) {
       for (const sess of rp.sessions) {
         if (lite) {
-          const sidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sess.sessionId);
+          const sidecar = readSidecarMeta(sess.sidecarDir || REASONIX_SESSION_META_DIR, sess.sessionId);
           if (sidecar.isDeleted) continue;
           const customName = sidecar.customName || null;
           const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
@@ -3855,6 +4585,7 @@ function buildUnifiedSessions(opts) {
             projectId: rp.projectId,
             projectDir: rp.projectPath || null,
             source: 'reasonix',
+            wslDistro: rp.wslDistro || null,
             createdAt: null,
             lastActiveAt: sess.modified || null,
             messageCount: 0,
@@ -3865,7 +4596,7 @@ function buildUnifiedSessions(opts) {
             lite: true,
           });
         } else {
-          const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId);
+          const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId, sess.sidecarDir);
           if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
           allSessions.push({
             sessionId: meta.sessionId,
@@ -3873,6 +4604,7 @@ function buildUnifiedSessions(opts) {
             projectId: rp.projectId,
             projectDir: rp.projectPath || null,
             source: 'reasonix',
+            wslDistro: rp.wslDistro || null,
             createdAt: meta.created,
             lastActiveAt: meta.modified,
             messageCount: meta.messageCount,
@@ -3892,7 +4624,7 @@ function buildUnifiedSessions(opts) {
     for (const op of ompProjects) {
       for (const sess of op.sessions) {
         if (lite) {
-          const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, sess.sessionId);
+          const sidecar = readSidecarMeta(sess.sidecarDir || OMP_SESSION_META_DIR, sess.sessionId);
           if (sidecar.isDeleted) continue;
           const customName = sidecar.customName || null;
           const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
@@ -3902,6 +4634,7 @@ function buildUnifiedSessions(opts) {
             projectId: op.projectId,
             projectDir: op.projectPath || null,
             source: 'omp',
+            wslDistro: op.wslDistro || null,
             createdAt: null,
             lastActiveAt: sess.modified || null,
             messageCount: 0,
@@ -3912,7 +4645,7 @@ function buildUnifiedSessions(opts) {
             lite: true,
           });
         } else {
-          const meta = extractOmpSessionMeta(sess.filePath, sess.sessionId, op.projectPath);
+          const meta = extractOmpSessionMeta(sess.filePath, sess.sessionId, op.projectPath, sess.sidecarDir);
           if (!meta || meta.isDeleted) continue;
           allSessions.push({
             sessionId: meta.sessionId,
@@ -3920,6 +4653,7 @@ function buildUnifiedSessions(opts) {
             projectId: op.projectId,
             projectDir: op.projectPath || null,
             source: 'omp',
+            wslDistro: op.wslDistro || null,
             createdAt: meta.created,
             lastActiveAt: meta.modified,
             messageCount: meta.messageCount,
@@ -3939,7 +4673,7 @@ function buildUnifiedSessions(opts) {
     for (const pp of piProjects) {
       for (const sess of pp.sessions) {
         if (lite) {
-          const sidecar = readSidecarMeta(PI_SESSIONS_DIR, sess.sessionId);
+          const sidecar = readSidecarMeta(sess.sidecarDir || PI_SESSIONS_DIR, sess.sessionId);
           if (sidecar.isDeleted) continue;
           const customName = sidecar.customName || null;
           const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
@@ -3949,6 +4683,7 @@ function buildUnifiedSessions(opts) {
             projectId: pp.projectId,
             projectDir: pp.projectPath || null,
             source: 'pi',
+            wslDistro: pp.wslDistro || null,
             createdAt: null,
             lastActiveAt: sess.modified || null,
             messageCount: 0,
@@ -3959,7 +4694,7 @@ function buildUnifiedSessions(opts) {
             lite: true,
           });
         } else {
-          const meta = extractPiSessionMeta(sess.filePath, sess.sessionId, pp.projectPath);
+          const meta = extractPiSessionMeta(sess.filePath, sess.sessionId, pp.projectPath, sess.sidecarDir);
           if (!meta || meta.isDeleted) continue;
           allSessions.push({
             sessionId: meta.sessionId,
@@ -3967,6 +4702,7 @@ function buildUnifiedSessions(opts) {
             projectId: pp.projectId,
             projectDir: pp.projectPath || null,
             source: 'pi',
+            wslDistro: pp.wslDistro || null,
             createdAt: meta.created,
             lastActiveAt: meta.modified,
             messageCount: meta.messageCount,
@@ -3986,7 +4722,7 @@ function buildUnifiedSessions(opts) {
     for (const dp of dshProjects) {
       for (const sess of dp.sessions) {
         if (lite) {
-          const sidecar = readSidecarMeta(DSH_SESSIONS_DIR, sess.sessionId);
+          const sidecar = readSidecarMeta(sess.sidecarDir || DSH_SESSIONS_DIR, sess.sessionId);
           if (sidecar.isDeleted) continue;
           const customName = sidecar.customName || null;
           const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
@@ -3996,6 +4732,7 @@ function buildUnifiedSessions(opts) {
             projectId: dp.projectId,
             projectDir: dp.projectPath || null,
             source: 'dsh',
+            wslDistro: dp.wslDistro || null,
             createdAt: null,
             lastActiveAt: sess.modified || null,
             messageCount: 0,
@@ -4006,7 +4743,7 @@ function buildUnifiedSessions(opts) {
             lite: true,
           });
         } else {
-          const meta = extractDshSessionMeta(sess.filePath, sess.sessionId, dp.projectPath);
+          const meta = extractDshSessionMeta(sess.filePath, sess.sessionId, dp.projectPath, sess.sidecarDir);
           if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
           allSessions.push({
             sessionId: meta.sessionId,
@@ -4014,6 +4751,7 @@ function buildUnifiedSessions(opts) {
             projectId: dp.projectId,
             projectDir: dp.projectPath || null,
             source: 'dsh',
+            wslDistro: dp.wslDistro || null,
             createdAt: meta.created,
             lastActiveAt: meta.modified,
             messageCount: meta.messageCount,
@@ -4067,7 +4805,7 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
       for (const cp of codexProjects) {
         if (allIds.includes(cp.projectId)) {
           for (const sess of cp.sessions) {
-            const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName);
+            const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName, sess.sidecarDir);
             if (meta && meta.messageCount > 0 && !meta.isDeleted) {
               sessions.push(meta);
             }
@@ -4081,14 +4819,15 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
     // Handle OpenCode projects
     if (isOpenCodeProject(pid)) {
       const opencodeProjects = getOpenCodeProjects();
-      const op = opencodeProjects.find(p => p.projectId === pid);
-      if (!op) return res.json([]);
-
+      const allIds = mergedProjectIds.get(pid) || [pid];
       const sessions = [];
-      for (const sess of op.sessions) {
-        const meta = extractOpenCodeSessionMeta(pid, sess);
-        if (!meta.isDeleted) {
-          sessions.push(meta);
+      for (const op of opencodeProjects) {
+        if (!allIds.includes(op.projectId)) continue;
+        for (const sess of op.sessions) {
+          const meta = extractOpenCodeSessionMeta(op.projectId, sess, op.sidecarDir, op.dbPath);
+          if (!meta.isDeleted) {
+            sessions.push(meta);
+          }
         }
       }
       sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
@@ -4103,7 +4842,7 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
       for (const rp of reasonixProjects) {
         if (allIds.includes(rp.projectId)) {
           for (const sess of rp.sessions) {
-            const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId);
+            const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId, sess.sidecarDir);
             if (meta && meta.messageCount > 0 && !meta.isDeleted) {
               sessions.push(meta);
             }
@@ -4122,7 +4861,7 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
       for (const op of ompProjects) {
         if (allIds.includes(op.projectId)) {
           for (const sess of op.sessions) {
-            const meta = extractOmpSessionMeta(sess.filePath, sess.sessionId, op.projectPath);
+            const meta = extractOmpSessionMeta(sess.filePath, sess.sessionId, op.projectPath, sess.sidecarDir);
             if (!meta.isDeleted) {
               sessions.push(meta);
             }
@@ -4141,7 +4880,7 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
       for (const pp of piProjects) {
         if (allIds.includes(pp.projectId)) {
           for (const sess of pp.sessions) {
-            const meta = extractPiSessionMeta(sess.filePath, sess.sessionId, pp.projectPath);
+            const meta = extractPiSessionMeta(sess.filePath, sess.sessionId, pp.projectPath, sess.sidecarDir);
             if (!meta.isDeleted) {
               sessions.push(meta);
             }
@@ -4160,7 +4899,7 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
       for (const dp of dshProjects) {
         if (allIds.includes(dp.projectId)) {
           for (const sess of dp.sessions) {
-            const meta = extractDshSessionMeta(sess.filePath, sess.sessionId, dp.projectPath);
+            const meta = extractDshSessionMeta(sess.filePath, sess.sessionId, dp.projectPath, sess.sidecarDir);
             if (meta && meta.messageCount > 0 && !meta.isDeleted) {
               sessions.push(meta);
             }
@@ -4200,7 +4939,8 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
 
     // Handle Codex sessions
     if (isCodexProject(pid)) {
-      const codexFile = findCodexSessionFile(sid);
+      const codexRecord = findCodexSessionRecord(sid);
+      const codexFile = codexRecord ? codexRecord.sess.filePath : null;
       if (!codexFile || !fs.existsSync(codexFile)) {
         return res.status(404).json({ error: 'Session not found' });
       }
@@ -4213,7 +4953,7 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
         return res.status(404).json({ error: 'Session not found' });
       }
 
-      const sidecar = readSidecarMeta(CODEX_SESSIONS_DIR, sid);
+      const sidecar = readSidecarMeta(codexRecord.sess.sidecarDir || CODEX_SESSIONS_DIR, sid);
       return res.json({
         source,
         sessionMeta,
@@ -4232,7 +4972,11 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
 
     // Handle OpenCode sessions
     if (isOpenCodeProject(pid)) {
-      const data = getOpenCodeSessionMessages(sid);
+      const ocRecord = findOpenCodeSessionRecord(sid);
+      if (!ocRecord) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+      const data = getOpenCodeSessionMessages(sid, ocRecord.proj.dbPath, ocRecord.proj.sidecarDir);
       if (!data) {
         return res.status(404).json({ error: 'Session not found' });
       }
@@ -4249,13 +4993,14 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
 
     // Handle Reasonix sessions
     if (isReasonixProject(pid)) {
-      const reasonixFile = findReasonixSessionFile(sid);
+      const reasonixRecord = findReasonixSessionRecord(sid);
+      const reasonixFile = reasonixRecord ? reasonixRecord.sess.filePath : null;
       if (!reasonixFile || !fs.existsSync(reasonixFile)) {
         return res.status(404).json({ error: 'Session not found' });
       }
 
       const { messages, customNameFromJsonl } = parseReasonixMessages(reasonixFile);
-      const sidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sid);
+      const sidecar = readSidecarMeta(reasonixRecord.sess.sidecarDir || REASONIX_SESSION_META_DIR, sid);
       const customName = sidecar.customName || customNameFromJsonl || null;
       const tags = sidecar.tags || [];
       const isFavorite = sidecar.isFavorite || false;
@@ -4278,17 +5023,18 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
 
     // Handle omp sessions
     if (isOmpProject(pid)) {
-      const ompFile = findOmpSessionFile(sid);
+      const ompRecord = findOmpSessionRecord(sid);
+      const ompFile = ompRecord ? ompRecord.sess.filePath : null;
       if (!ompFile || !fs.existsSync(ompFile)) {
         return res.status(404).json({ error: 'Session not found' });
       }
 
-      const { messages, customNameFromJsonl } = parseOmpSession(ompFile);
-      const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, sid);
+      const { messages, customNameFromJsonl } = parseOmpSession(ompFile, ompRecord.sess.sidecarDir);
+      const sidecar = readSidecarMeta(ompRecord.sess.sidecarDir || OMP_SESSION_META_DIR, sid);
       const customName = sidecar.customName || customNameFromJsonl || null;
       const tags = sidecar.tags || [];
       const isFavorite = sidecar.isFavorite || false;
-      const ompData = readOmpSessionData(ompFile);
+      const ompData = readOmpSessionData(ompFile, ompRecord.sess.sidecarDir);
 
       return res.json({
         source: 'omp',
@@ -4307,17 +5053,18 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
 
     // Handle pi sessions
     if (isPiProject(pid)) {
-      const piFile = findPiSessionFile(sid);
+      const piRecord = findPiSessionRecord(sid);
+      const piFile = piRecord ? piRecord.sess.filePath : null;
       if (!piFile || !fs.existsSync(piFile)) {
         return res.status(404).json({ error: 'Session not found' });
       }
 
-      const { messages, customNameFromJsonl } = parsePiSession(piFile);
-      const sidecar = readSidecarMeta(PI_SESSIONS_DIR, sid);
+      const { messages, customNameFromJsonl } = parsePiSession(piFile, piRecord.sess.sidecarDir);
+      const sidecar = readSidecarMeta(piRecord.sess.sidecarDir || PI_SESSIONS_DIR, sid);
       const customName = sidecar.customName || customNameFromJsonl || null;
       const tags = sidecar.tags || [];
       const isFavorite = sidecar.isFavorite || false;
-      const piData = readPiSessionData(piFile);
+      const piData = readPiSessionData(piFile, piRecord.sess.sidecarDir);
 
       return res.json({
         source: 'pi',
@@ -4336,17 +5083,18 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
 
     // Handle dsh sessions
     if (isDshProject(pid)) {
-      const dshFile = findDshSessionFile(sid);
+      const dshRecord = findDshSessionRecord(sid);
+      const dshFile = dshRecord ? dshRecord.sess.filePath : null;
       if (!dshFile || !fs.existsSync(dshFile)) {
         return res.status(404).json({ error: 'Session not found' });
       }
 
-      const { messages, customNameFromJsonl } = parseDshSession(dshFile);
-      const sidecar = readSidecarMeta(DSH_SESSIONS_DIR, sid);
+      const { messages, customNameFromJsonl } = parseDshSession(dshFile, dshRecord.sess.sidecarDir);
+      const sidecar = readSidecarMeta(dshRecord.sess.sidecarDir || DSH_SESSIONS_DIR, sid);
       const customName = sidecar.customName || customNameFromJsonl || null;
       const tags = sidecar.tags || [];
       const isFavorite = sidecar.isFavorite || false;
-      const dshData = readDshSessionData(dshFile);
+      const dshData = readDshSessionData(dshFile, dshRecord.sess.sidecarDir);
 
       return res.json({
         source: 'dsh',
@@ -4450,68 +5198,29 @@ app.post('/api/sessions/batch-meta', (req, res) => {
       }
       try {
         let existing;
-        if (isOpenCodeProject(pid)) {
-          existing = readOpenCodeSidecarMeta(sid);
+        if (isCodexProject(pid) || isOpenCodeProject(pid) || isReasonixProject(pid) ||
+            isOmpProject(pid) || isPiProject(pid) || isDshProject(pid)) {
+          const source = isCodexProject(pid) ? 'codex'
+            : isOpenCodeProject(pid) ? 'opencode'
+            : isReasonixProject(pid) ? 'reasonix'
+            : isOmpProject(pid) ? 'omp'
+            : isPiProject(pid) ? 'pi'
+            : 'dsh';
+          const sidecarDir = findAgentSessionSidecarDir(source, sid);
+          existing = source === 'opencode'
+            ? readOpenCodeSidecarMeta(sid, sidecarDir)
+            : readSidecarMeta(sidecarDir, sid);
           if (patch.customName !== undefined) existing.customName = patch.customName;
           if (patch.tags !== undefined) existing.tags = patch.tags;
           if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
           if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
           existing.updatedAt = new Date().toISOString();
-          writeOpenCodeSidecarMeta(sid, existing);
-        } else if (isReasonixProject(pid)) {
-          existing = readSidecarMeta(REASONIX_SESSION_META_DIR, sid);
-          if (patch.customName !== undefined) existing.customName = patch.customName;
-          if (patch.tags !== undefined) existing.tags = patch.tags;
-          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
-          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
-          existing.updatedAt = new Date().toISOString();
-          writeSidecarMeta(REASONIX_SESSION_META_DIR, sid, existing);
-          for (const [key] of sessionCache) {
-            if (String(key).includes(sid)) sessionCache.delete(key);
+          if (source === 'opencode') {
+            writeOpenCodeSidecarMeta(sid, existing, sidecarDir);
+          } else {
+            writeSidecarMeta(sidecarDir, sid, existing);
           }
-        } else if (isOmpProject(pid)) {
-          existing = readSidecarMeta(OMP_SESSION_META_DIR, sid);
-          if (patch.customName !== undefined) existing.customName = patch.customName;
-          if (patch.tags !== undefined) existing.tags = patch.tags;
-          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
-          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
-          existing.updatedAt = new Date().toISOString();
-          writeSidecarMeta(OMP_SESSION_META_DIR, sid, existing);
-          for (const [key] of sessionCache) {
-            if (String(key).includes(sid)) sessionCache.delete(key);
-          }
-        } else if (isPiProject(pid)) {
-          existing = readSidecarMeta(PI_SESSIONS_DIR, sid);
-          if (patch.customName !== undefined) existing.customName = patch.customName;
-          if (patch.tags !== undefined) existing.tags = patch.tags;
-          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
-          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
-          existing.updatedAt = new Date().toISOString();
-          writeSidecarMeta(PI_SESSIONS_DIR, sid, existing);
-          for (const [key] of sessionCache) {
-            if (String(key).includes(sid)) sessionCache.delete(key);
-          }
-        } else if (isDshProject(pid)) {
-          existing = readSidecarMeta(DSH_SESSIONS_DIR, sid);
-          if (patch.customName !== undefined) existing.customName = patch.customName;
-          if (patch.tags !== undefined) existing.tags = patch.tags;
-          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
-          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
-          existing.updatedAt = new Date().toISOString();
-          writeSidecarMeta(DSH_SESSIONS_DIR, sid, existing);
-          for (const [key] of sessionCache) {
-            if (String(key).includes(sid)) sessionCache.delete(key);
-          }
-
-        } else if (isCodexProject(pid)) {
-          existing = readSidecarMeta(CODEX_SESSIONS_DIR, sid);
-          if (patch.customName !== undefined) existing.customName = patch.customName;
-          if (patch.tags !== undefined) existing.tags = patch.tags;
-          if (patch.isFavorite !== undefined) existing.isFavorite = patch.isFavorite;
-          if (patch.isDeleted !== undefined) existing.isDeleted = patch.isDeleted;
-          existing.updatedAt = new Date().toISOString();
-          writeSidecarMeta(CODEX_SESSIONS_DIR, sid, existing);
-          // Invalidate codex cache entries for this session
+          // Invalidate cached metadata for this session
           for (const [key] of sessionCache) {
             if (String(key).includes(sid)) sessionCache.delete(key);
           }
@@ -4524,7 +5233,7 @@ app.post('/api/sessions/batch-meta', (req, res) => {
           } else if (typeof sessionFile === 'string') {
             dir = path.dirname(sessionFile);
           } else {
-            dir = path.join(PROJECTS_DIR, pid);
+            throw new Error('Session not found');
           }
           existing = readSidecarMeta(dir, sid);
           if (patch.customName !== undefined) existing.customName = patch.customName;
@@ -4560,29 +5269,32 @@ app.put('/api/projects/:pid/sessions/:sid/meta', (req, res) => {
     const pid = req.params.pid;
     const sid = req.params.sid;
 
-    // Handle OpenCode sessions
-    if (isOpenCodeProject(pid)) {
-      const { customName, tags, isFavorite, isDeleted } = req.body;
-      const existing = readOpenCodeSidecarMeta(sid);
+    // Handle non-Claude sessions (OpenCode / Reasonix / omp / pi / dsh / Codex)
+    if (isOpenCodeProject(pid) || isReasonixProject(pid) || isOmpProject(pid) ||
+        isPiProject(pid) || isDshProject(pid) || isCodexProject(pid)) {
+      const source = isOpenCodeProject(pid) ? 'opencode'
+        : isReasonixProject(pid) ? 'reasonix'
+        : isOmpProject(pid) ? 'omp'
+        : isPiProject(pid) ? 'pi'
+        : isDshProject(pid) ? 'dsh'
+        : 'codex';
 
-      if (customName !== undefined) existing.customName = customName;
-      if (tags !== undefined) existing.tags = tags;
-      if (isFavorite !== undefined) existing.isFavorite = isFavorite;
-      if (isDeleted !== undefined) existing.isDeleted = isDeleted;
-      existing.updatedAt = new Date().toISOString();
-
-      writeOpenCodeSidecarMeta(sid, existing);
-      return res.json({ ok: true, meta: existing });
-    }
-
-    // Handle Reasonix sessions
-    if (isReasonixProject(pid)) {
-      const reasonixFile = findReasonixSessionFile(sid);
-      if (!reasonixFile) {
+      let found = false;
+      if (source === 'codex') found = !!findCodexSessionRecord(sid);
+      else if (source === 'opencode') found = !!findOpenCodeSessionRecord(sid);
+      else if (source === 'reasonix') found = !!findReasonixSessionRecord(sid);
+      else if (source === 'omp') found = !!findOmpSessionRecord(sid);
+      else if (source === 'pi') found = !!findPiSessionRecord(sid);
+      else if (source === 'dsh') found = !!findDshSessionRecord(sid);
+      if (!found) {
         return res.status(404).json({ error: 'Session not found' });
       }
+
       const { customName, tags, isFavorite, isDeleted } = req.body;
-      const existing = readSidecarMeta(REASONIX_SESSION_META_DIR, sid);
+      const sidecarDir = findAgentSessionSidecarDir(source, sid);
+      const existing = source === 'opencode'
+        ? readOpenCodeSidecarMeta(sid, sidecarDir)
+        : readSidecarMeta(sidecarDir, sid);
 
       if (customName !== undefined) existing.customName = customName;
       if (tags !== undefined) existing.tags = tags;
@@ -4590,73 +5302,11 @@ app.put('/api/projects/:pid/sessions/:sid/meta', (req, res) => {
       if (isDeleted !== undefined) existing.isDeleted = isDeleted;
       existing.updatedAt = new Date().toISOString();
 
-      writeSidecarMeta(REASONIX_SESSION_META_DIR, sid, existing);
-      for (const [key] of sessionCache) {
-        if (String(key).includes(sid)) sessionCache.delete(key);
+      if (source === 'opencode') {
+        writeOpenCodeSidecarMeta(sid, existing, sidecarDir);
+      } else {
+        writeSidecarMeta(sidecarDir, sid, existing);
       }
-      return res.json({ ok: true, meta: existing });
-    }
-
-    // Handle omp sessions
-    if (isOmpProject(pid)) {
-      const ompFile = findOmpSessionFile(sid);
-      if (!ompFile) {
-        return res.status(404).json({ error: 'Session not found' });
-      }
-      const { customName, tags, isFavorite, isDeleted } = req.body;
-      const existing = readSidecarMeta(OMP_SESSION_META_DIR, sid);
-
-      if (customName !== undefined) existing.customName = customName;
-      if (tags !== undefined) existing.tags = tags;
-      if (isFavorite !== undefined) existing.isFavorite = isFavorite;
-      if (isDeleted !== undefined) existing.isDeleted = isDeleted;
-      existing.updatedAt = new Date().toISOString();
-
-      writeSidecarMeta(OMP_SESSION_META_DIR, sid, existing);
-      for (const [key] of sessionCache) {
-        if (String(key).includes(sid)) sessionCache.delete(key);
-      }
-      return res.json({ ok: true, meta: existing });
-    }
-
-    // Handle pi sessions
-    if (isPiProject(pid)) {
-      const piFile = findPiSessionFile(sid);
-      if (!piFile) {
-        return res.status(404).json({ error: 'Session not found' });
-      }
-      const { customName, tags, isFavorite, isDeleted } = req.body;
-      const existing = readSidecarMeta(PI_SESSIONS_DIR, sid);
-
-      if (customName !== undefined) existing.customName = customName;
-      if (tags !== undefined) existing.tags = tags;
-      if (isFavorite !== undefined) existing.isFavorite = isFavorite;
-      if (isDeleted !== undefined) existing.isDeleted = isDeleted;
-      existing.updatedAt = new Date().toISOString();
-
-      writeSidecarMeta(PI_SESSIONS_DIR, sid, existing);
-      for (const [key] of sessionCache) {
-        if (String(key).includes(sid)) sessionCache.delete(key);
-      }
-      return res.json({ ok: true, meta: existing });
-    }
-
-    // Handle dsh sessions
-    if (isDshProject(pid)) {
-      const dshFile = findDshSessionFile(sid);
-      if (!dshFile) {
-        return res.status(404).json({ error: 'Session not found' });
-      }
-      const { customName, tags, isFavorite, isDeleted } = req.body;
-      const existing = readSidecarMeta(DSH_SESSIONS_DIR, sid);
-
-      if (customName !== undefined) existing.customName = customName;
-      if (tags !== undefined) existing.tags = tags;
-      if (isFavorite !== undefined) existing.isFavorite = isFavorite;
-      if (isDeleted !== undefined) existing.isDeleted = isDeleted;
-      existing.updatedAt = new Date().toISOString();
-
-      writeSidecarMeta(DSH_SESSIONS_DIR, sid, existing);
       for (const [key] of sessionCache) {
         if (String(key).includes(sid)) sessionCache.delete(key);
       }
@@ -4666,14 +5316,7 @@ app.put('/api/projects/:pid/sessions/:sid/meta', (req, res) => {
     let sidecarDir;
     let cacheKey;
 
-    if (isCodexProject(pid)) {
-      const codexFile = findCodexSessionFile(sid);
-      if (!codexFile) {
-        return res.status(404).json({ error: 'Session not found' });
-      }
-      sidecarDir = CODEX_SESSIONS_DIR;
-      cacheKey = 'codex:' + codexFile;
-    } else {
+    {
       const sessionFile = findSessionFile(pid, sid);
       if (!sessionFile) {
         return res.status(404).json({ error: 'Session not found' });
@@ -4716,15 +5359,17 @@ app.get('/api/search', (req, res) => {
     const MAX_RESULTS = 50;
     const results = [];
 
-    const projectDirs = listProjectDirs();
+    const projectDirs = listAllClaudeProjectDirs();
     const targetDirs = projectFilter
-      ? projectDirs.filter(p => p.dirName === projectFilter)
+      ? projectDirs.filter(p => getClaudeProjectIdForEntry(p) === projectFilter)
       : projectDirs;
 
     outer:
-    for (const { dirName, dirPath } of targetDirs) {
-      const projectPath = getProjectPath(dirPath);
-      const projectName = projectPath || dirName.replace(/^-/, '/').replace(/-/g, '/');
+    for (const entry of targetDirs) {
+      const dirName = entry.dirName;
+      const dirPath = entry.dirPath;
+      const dirProjectId = getClaudeProjectIdForEntry(entry);
+      const projectName = getClaudeProjectDisplayPath(dirPath, dirName);
 
       let files;
       try {
@@ -4793,7 +5438,7 @@ app.get('/api/search', (req, res) => {
                 (contextEnd < searchText.length ? '...' : '');
 
               results.push({
-                projectId: dirName,
+                projectId: dirProjectId || dirName,
                 projectName,
                 sessionId,
                 sessionName: sessionName || sessionId.substring(0, 8),
@@ -4819,7 +5464,7 @@ app.get('/api/search', (req, res) => {
           if (results.length >= MAX_RESULTS) break outerCodex;
 
           // Skip deleted Codex sessions
-          const codexSidecar = readSidecarMeta(CODEX_SESSIONS_DIR, sess.sessionId);
+          const codexSidecar = readSidecarMeta(sess.sidecarDir || CODEX_SESSIONS_DIR, sess.sessionId);
           if (codexSidecar.isDeleted) continue;
 
           let content;
@@ -4883,7 +5528,7 @@ app.get('/api/search', (req, res) => {
         for (const sess of rp.sessions) {
           if (results.length >= MAX_RESULTS) break outerReasonix;
 
-          const reasonixSidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sess.sessionId);
+          const reasonixSidecar = readSidecarMeta(sess.sidecarDir || REASONIX_SESSION_META_DIR, sess.sessionId);
           if (reasonixSidecar.isDeleted) continue;
 
           let content;
@@ -4936,7 +5581,7 @@ app.get('/api/search', (req, res) => {
         for (const sess of op.sessions) {
           if (results.length >= MAX_RESULTS) break outerOmp;
 
-          const ompSidecar = readSidecarMeta(OMP_SESSION_META_DIR, sess.sessionId);
+          const ompSidecar = readSidecarMeta(sess.sidecarDir || OMP_SESSION_META_DIR, sess.sessionId);
           if (ompSidecar.isDeleted) continue;
 
           let content;
@@ -4999,7 +5644,7 @@ app.get('/api/search', (req, res) => {
         for (const sess of pp.sessions) {
           if (results.length >= MAX_RESULTS) break outerPi;
 
-          const piSidecar = readSidecarMeta(PI_SESSIONS_DIR, sess.sessionId);
+          const piSidecar = readSidecarMeta(sess.sidecarDir || PI_SESSIONS_DIR, sess.sessionId);
           if (piSidecar.isDeleted) continue;
 
           let content;
@@ -5063,10 +5708,10 @@ app.get('/api/search', (req, res) => {
         for (const sess of dp.sessions) {
           if (results.length >= MAX_RESULTS) break outerDsh;
 
-          const dshSidecar = readSidecarMeta(DSH_SESSIONS_DIR, sess.sessionId);
+          const dshSidecar = readSidecarMeta(sess.sidecarDir || DSH_SESSIONS_DIR, sess.sessionId);
           if (dshSidecar.isDeleted) continue;
 
-          const data = readDshSessionData(sess.filePath);
+          const data = readDshSessionData(sess.filePath, sess.sidecarDir);
           if (!data) continue;
 
           let sessionName = null;
@@ -5119,9 +5764,9 @@ app.get('/api/stats', (req, res) => {
   try {
     const projectFilter = req.query.project || null;
     const geminiProjectFilter = projectFilter && projectFilter.startsWith('gemini:') ? projectFilter : null;
-    const projectDirs = listProjectDirs();
+    const projectDirs = listAllClaudeProjectDirs();
     const targetDirs = projectFilter && !isCodexProject(projectFilter) && !geminiProjectFilter
-      ? projectDirs.filter(p => p.dirName === projectFilter)
+      ? projectDirs.filter(p => getClaudeProjectIdForEntry(p) === projectFilter)
       : (!projectFilter ? projectDirs : []);
 
     const totalTokens = { input: 0, output: 0, cacheCreation: 0, cacheRead: 0 };
@@ -5137,9 +5782,11 @@ app.get('/api/stats', (req, res) => {
     const thirtyDaysAgo = new Date(now);
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
-    for (const { dirName, dirPath } of targetDirs) {
-      const projectPath = getProjectPath(dirPath);
-      const projectName = projectPath || dirName.replace(/^-/, '/').replace(/-/g, '/');
+    for (const entry of targetDirs) {
+      const dirName = entry.dirName;
+      const dirPath = entry.dirPath;
+      const dirProjectId = getClaudeProjectIdForEntry(entry);
+      const projectName = getClaudeProjectDisplayPath(dirPath, dirName);
 
       let files;
       try {
@@ -5220,8 +5867,8 @@ app.get('/api/stats', (req, res) => {
       totalSessions += projectSessionCount;
 
       if (projectInput > 0 || projectOutput > 0) {
-        byProjectMap.set(dirName, {
-          projectId: dirName,
+        byProjectMap.set(dirProjectId || dirName, {
+          projectId: dirProjectId || dirName,
           projectName,
           input: projectInput,
           output: projectOutput,
@@ -5243,7 +5890,7 @@ app.get('/api/stats', (req, res) => {
 
       for (const sess of cp.sessions) {
         // Skip deleted Codex sessions
-        const codexStatsSidecar = readSidecarMeta(CODEX_SESSIONS_DIR, sess.sessionId);
+        const codexStatsSidecar = readSidecarMeta(sess.sidecarDir || CODEX_SESSIONS_DIR, sess.sessionId);
         if (codexStatsSidecar.isDeleted) continue;
 
         let content;
@@ -5327,9 +5974,14 @@ app.get('/api/stats', (req, res) => {
     if (!projectFilter || geminiProjectFilter) {
       const knownProjectPaths = collectKnownProjectPaths();
       const geminiProjectPathMap = buildGeminiProjectPathMap(knownProjectPaths);
-      const geminiSessionFiles = findGeminiSessionFiles(GEMINI_TMP_DIR);
+      const geminiSessionFiles = [];
+      for (const root of getDataRoots()) {
+        for (const filePath of findGeminiSessionFiles(path.join(root.homePath, '.gemini', 'tmp'))) {
+          geminiSessionFiles.push({ filePath, root });
+        }
+      }
 
-      for (const filePath of geminiSessionFiles) {
+      for (const { filePath, root } of geminiSessionFiles) {
         let sessionData;
         try { sessionData = JSON.parse(fs.readFileSync(filePath, 'utf-8')); } catch { continue; }
 
@@ -5337,7 +5989,7 @@ app.get('/api/stats', (req, res) => {
         const projectId = 'gemini:' + (projectHash || sessionData.sessionId || path.basename(filePath, '.json'));
         if (geminiProjectFilter && projectId !== geminiProjectFilter) continue;
 
-        const projectPath = resolveGeminiProjectPath(projectHash, sessionData, knownProjectPaths, geminiProjectPathMap);
+        const projectPath = resolveGeminiProjectPath(projectHash, sessionData, knownProjectPaths, geminiProjectPathMap, root);
         const messages = Array.isArray(sessionData.messages) ? sessionData.messages : [];
 
         let projectInput = 0;
@@ -5413,9 +6065,9 @@ app.get('/api/stats', (req, res) => {
 
     for (const rp of targetReasonixStats) {
       for (const sess of rp.sessions) {
-        const reasonixStatsSidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sess.sessionId);
+        const reasonixStatsSidecar = readSidecarMeta(sess.sidecarDir || REASONIX_SESSION_META_DIR, sess.sessionId);
         if (reasonixStatsSidecar.isDeleted) continue;
-        const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId);
+        const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId, sess.sidecarDir);
         if (!meta || meta.messageCount === 0) continue;
         totalSessions++;
         totalMessages += meta.messageCount;
@@ -5434,10 +6086,10 @@ app.get('/api/stats', (req, res) => {
       let projectSessionCount = 0;
 
       for (const sess of op.sessions) {
-        const ompStatsSidecar = readSidecarMeta(OMP_SESSION_META_DIR, sess.sessionId);
+        const ompStatsSidecar = readSidecarMeta(sess.sidecarDir || OMP_SESSION_META_DIR, sess.sessionId);
         if (ompStatsSidecar.isDeleted) continue;
 
-        const data = readOmpSessionData(sess.filePath);
+        const data = readOmpSessionData(sess.filePath, sess.sidecarDir);
         if (!data || data.messageCount === 0) continue;
         projectSessionCount++;
         totalMessages += data.messageCount;
@@ -5495,10 +6147,10 @@ app.get('/api/stats', (req, res) => {
       let projectSessionCount = 0;
 
       for (const sess of pp.sessions) {
-        const piStatsSidecar = readSidecarMeta(PI_SESSIONS_DIR, sess.sessionId);
+        const piStatsSidecar = readSidecarMeta(sess.sidecarDir || PI_SESSIONS_DIR, sess.sessionId);
         if (piStatsSidecar.isDeleted) continue;
 
-        const data = readPiSessionData(sess.filePath);
+        const data = readPiSessionData(sess.filePath, sess.sidecarDir);
         if (!data || data.messageCount === 0) continue;
         projectSessionCount++;
         totalMessages += data.messageCount;
@@ -5556,10 +6208,10 @@ app.get('/api/stats', (req, res) => {
       let projectSessionCount = 0;
 
       for (const sess of dp.sessions) {
-        const dshStatsSidecar = readSidecarMeta(DSH_SESSIONS_DIR, sess.sessionId);
+        const dshStatsSidecar = readSidecarMeta(sess.sidecarDir || DSH_SESSIONS_DIR, sess.sessionId);
         if (dshStatsSidecar.isDeleted) continue;
 
-        const data = readDshSessionData(sess.filePath);
+        const data = readDshSessionData(sess.filePath, sess.sidecarDir);
         if (!data || data.messageCount === 0) continue;
         projectSessionCount++;
         totalMessages += data.messageCount;
@@ -5643,12 +6295,14 @@ app.get('/api/timeline', (req, res) => {
     const startDate = new Date(endDate);
     startDate.setMonth(startDate.getMonth() - months);
 
-    const projectDirs = listProjectDirs();
+    const projectDirs = listAllClaudeProjectDirs();
     const dayMap = new Map(); // "YYYY-MM-DD" -> { sessionCount, messageCount, totalTokens, sessions[] }
 
-    for (const { dirName, dirPath } of projectDirs) {
-      const projectPath = getProjectPath(dirPath);
-      const projectName = normalizePath(projectPath || dirName.replace(/^-/, '/').replace(/-/g, '/'));
+    for (const entry of projectDirs) {
+      const dirName = entry.dirName;
+      const dirPath = entry.dirPath;
+      const dirProjectId = getClaudeProjectIdForEntry(entry);
+      const projectName = normalizePath(getClaudeProjectDisplayPath(dirPath, dirName));
       const shortName = projectName;
 
       const sessions = scanProjectSessions(dirPath);
@@ -5671,7 +6325,7 @@ app.get('/api/timeline', (req, res) => {
         day.messageCount += session.messageCount || 0;
         day.sessions.push({
           sessionId: session.sessionId,
-          projectId: dirName,
+          projectId: dirProjectId || dirName,
           projectName: shortName,
           title: session.customName || session.displayName || 'Untitled',
           messageCount: session.messageCount || 0,
@@ -5685,7 +6339,7 @@ app.get('/api/timeline', (req, res) => {
       const shortName = normalizePath(cp.projectPath);
 
       for (const sess of cp.sessions) {
-        const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName);
+        const meta = extractCodexSessionMeta(sess.filePath, sess.sessionId, sess.displayName, sess.sidecarDir);
         if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
 
         const dateStr = meta.created
@@ -5718,7 +6372,7 @@ app.get('/api/timeline', (req, res) => {
       const shortName = normalizePath(rp.projectPath);
 
       for (const sess of rp.sessions) {
-        const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId);
+        const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId, sess.sidecarDir);
         if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
 
         const dateStr = meta.created
@@ -5751,7 +6405,7 @@ app.get('/api/timeline', (req, res) => {
       const shortName = normalizePath(op.projectPath);
 
       for (const sess of op.sessions) {
-        const meta = extractOmpSessionMeta(sess.filePath, sess.sessionId, op.projectPath);
+        const meta = extractOmpSessionMeta(sess.filePath, sess.sessionId, op.projectPath, sess.sidecarDir);
         if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
 
         const dateStr = meta.created
@@ -5784,7 +6438,7 @@ app.get('/api/timeline', (req, res) => {
       const shortName = normalizePath(pp.projectPath);
 
       for (const sess of pp.sessions) {
-        const meta = extractPiSessionMeta(sess.filePath, sess.sessionId, pp.projectPath);
+        const meta = extractPiSessionMeta(sess.filePath, sess.sessionId, pp.projectPath, sess.sidecarDir);
         if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
 
         const dateStr = meta.created
@@ -5866,7 +6520,7 @@ app.get('/api/timeline', (req, res) => {
 app.get('/api/tags', (req, res) => {
   try {
     const allTags = new Set();
-    const projectDirs = listProjectDirs();
+    const projectDirs = listAllClaudeProjectDirs();
 
     for (const { dirPath } of projectDirs) {
       const metaDir = path.join(dirPath, 'session-meta');
@@ -5889,15 +6543,19 @@ app.get('/api/tags', (req, res) => {
       }
     }
 
-    // Reasonix / omp / pi / Codex / OpenCode 的 sidecar 标签
-    const extraMetaDirs = [
-      REASONIX_SESSION_META_DIR,
-      OMP_SESSION_META_DIR,
-      PI_SESSION_META_DIR,
-      path.join(CODEX_SESSIONS_DIR, 'session-meta'),
-      OPENCODE_SESSION_META_DIR,
-      DSH_SESSION_META_DIR,
-    ];
+    // Reasonix / omp / pi / Codex / OpenCode / dsh 的 sidecar 标签。
+    // 遍历全部数据根目录（Windows host + WSL 发行版用户）。
+    const extraMetaDirs = [];
+    for (const root of getDataRoots()) {
+      extraMetaDirs.push(
+        getReasonixSessionMetaDir(root),
+        path.join(root.homePath, '.omp', 'agent', 'sessions', 'session-meta'),
+        path.join(root.homePath, '.pi', 'agent', 'sessions', 'session-meta'),
+        path.join(root.homePath, '.codex', 'sessions', 'session-meta'),
+        getOpenCodeSessionMetaDir(root),
+        path.join(root.homePath, '.dsh', 'sessions', 'session-meta'),
+      );
+    }
     for (const metaDir of extraMetaDirs) {
       let metaFiles;
       try {
@@ -5933,16 +6591,18 @@ app.get('/api/prompts', (req, res) => {
     const page = parseInt(req.query.page, 10) || 1;
     const pageSize = parseInt(req.query.pageSize, 10) || 50;
 
-    const projectDirs = listProjectDirs();
+    const projectDirs = listAllClaudeProjectDirs();
     const targetDirs = projectFilter
-      ? projectDirs.filter(p => p.dirName === projectFilter)
+      ? projectDirs.filter(p => getClaudeProjectIdForEntry(p) === projectFilter)
       : projectDirs;
 
     const allPrompts = [];
 
-    for (const { dirName, dirPath } of targetDirs) {
-      const projectPath = getProjectPath(dirPath);
-      const projectName = projectPath || dirName.replace(/^-/, '/').replace(/-/g, '/');
+    for (const entry of targetDirs) {
+      const dirName = entry.dirName;
+      const dirPath = entry.dirPath;
+      const dirProjectId = getClaudeProjectIdForEntry(entry);
+      const projectName = getClaudeProjectDisplayPath(dirPath, dirName);
 
       let files;
       try {
@@ -5989,7 +6649,7 @@ app.get('/api/prompts', (req, res) => {
 
             if (text) {
               allPrompts.push({
-                projectId: dirName,
+                projectId: dirProjectId || dirName,
                 projectName,
                 sessionId,
                 sessionName: sessionName || sessionId.substring(0, 8),
@@ -6193,7 +6853,7 @@ function openTerminalWithCommand(projectPath, command, wslDistro) {
   if (platform === 'win32') {
     if (wslDistro) {
       // WSL：通过 wsl.exe 进入发行版，--cd 切到 Linux 工作目录后执行命令；cmd /k 保持窗口
-      const wslCmd = `wsl.exe -d ${wslDistro} --cd "${projectPath}" -- ${command}`;
+      const wslCmd = `wsl.exe -d "${wslDistro}" --cd "${projectPath}" -- ${command}`;
       exec(`start "Inkstone" cmd /k "${wslCmd}"`, { windowsHide: false });
       return;
     }
@@ -6242,7 +6902,8 @@ app.post('/api/open-terminal', (req, res) => {
       if (!cp || !cp.projectPath) {
         return res.status(404).json({ error: 'Codex project not found' });
       }
-      projectPath = cp.projectPath;
+      wslDistro = cp.wslDistro || null;
+      projectPath = wslDistro ? (cp.linuxProjectPath || cp.projectPath) : cp.projectPath;
       // 从会话文件中读取 Codex CLI 需要的真实 session ID（payload.id）
       const sess = cp.sessions.find(s => s.sessionId === sessionId);
       let realSessionId = sessionId;
@@ -6260,7 +6921,8 @@ app.post('/api/open-terminal', (req, res) => {
       if (!op || !op.projectPath) {
         return res.status(404).json({ error: 'OpenCode project not found' });
       }
-      projectPath = op.projectPath;
+      wslDistro = op.wslDistro || null;
+      projectPath = wslDistro ? (op.linuxProjectPath || op.projectPath) : op.projectPath;
       command = `opencode -s ${sessionId}`;
     } else if (isReasonixProject(projectId)) {
       // Reasonix 项目：从缓存中查找项目路径
@@ -6269,7 +6931,8 @@ app.post('/api/open-terminal', (req, res) => {
       if (!rp || !rp.projectPath) {
         return res.status(404).json({ error: 'Reasonix project not found' });
       }
-      projectPath = rp.projectPath;
+      wslDistro = rp.wslDistro || null;
+      projectPath = wslDistro ? (rp.linuxProjectPath || rp.projectPath) : rp.projectPath;
       command = `reasonix --resume ${sessionId}`;
     } else if (isOmpProject(projectId)) {
       // omp 项目：从缓存中查找项目路径
@@ -6278,7 +6941,8 @@ app.post('/api/open-terminal', (req, res) => {
       if (!op || !op.projectPath) {
         return res.status(404).json({ error: 'OMP project not found' });
       }
-      projectPath = op.projectPath;
+      wslDistro = op.wslDistro || null;
+      projectPath = wslDistro ? (op.linuxProjectPath || op.projectPath) : op.projectPath;
       command = `omp --resume ${sessionId}`;
     } else if (isPiProject(projectId)) {
       // pi 项目：从缓存中查找项目路径
@@ -6287,7 +6951,8 @@ app.post('/api/open-terminal', (req, res) => {
       if (!pp || !pp.projectPath) {
         return res.status(404).json({ error: 'Pi project not found' });
       }
-      projectPath = pp.projectPath;
+      wslDistro = pp.wslDistro || null;
+      projectPath = wslDistro ? (pp.linuxProjectPath || pp.projectPath) : pp.projectPath;
       // pi 支持全局按 ID 解析（resolveSessionPath 走 SessionManager.listAll）
       command = `pi --session ${sessionId}`;
     } else if (isDshProject(projectId)) {
@@ -6297,8 +6962,9 @@ app.post('/api/open-terminal', (req, res) => {
       if (!dp || !dp.projectPath) {
         return res.status(404).json({ error: 'DSH project not found' });
       }
-      projectPath = dp.projectPath;
-      command = dshResumeCommand(sessionId);
+      wslDistro = dp.wslDistro || null;
+      projectPath = wslDistro ? (dp.linuxProjectPath || dp.projectPath) : dp.projectPath;
+      command = dshResumeCommand(sessionId, getDataRootByKey(dp.rootKey));
     } else {
       // Claude 项目：查找会话文件所在的目录（支持合并项目和 WSL）
       const sessionFile = findSessionFile(projectId, sessionId);
@@ -6312,7 +6978,10 @@ app.post('/api/open-terminal', (req, res) => {
         // WSL：projectPath 是发行版内的 Linux 路径（来自 JSONL 的 cwd）
         // 无法从 cwd 取到时，从目录名推断 Linux 路径（如 -home-banlan-x -> /home/banlan/x）
         if (!projectPath) {
-          projectPath = projectId.replace(/^-/, '/').replace(/-/g, '/');
+          // WSL project ids look like wsl:<distro>:<user>:<encoded-dir>;
+          // only decode the encoded directory part as a Linux path.
+          const encoded = projectId.includes(':') ? projectId.split(':').pop() : projectId;
+          projectPath = encoded.replace(/^-/, '/').replace(/-/g, '/');
         }
         command = `claude --resume ${sessionId}`;
         // Linux 路径无法用 fs.existsSync 在 Windows 侧校验；会话文件已由 findSessionFile 确认存在
@@ -6342,13 +7011,16 @@ app.post('/api/open-terminal', (req, res) => {
       command = `claude --resume ${sessionId}`;
     }
 
-    // 校验项目目录是否存在
-    if (!fs.existsSync(projectPath)) {
+    // 校验项目目录是否存在（WSL 路径通过 wsl.exe 校验，不走 Windows fs）
+    if (wslDistro && (!projectPath || projectPath === 'unknown' || String(projectPath).replaceAll(String.fromCharCode(92), '/').startsWith('//wsl.localhost'))) {
+      return res.status(404).json({ error: 'WSL project path not found (session cwd is missing)' });
+    }
+    if (!wslDistro && !fs.existsSync(projectPath)) {
       return res.status(404).json({ error: `Project directory does not exist: ${projectPath}` });
     }
 
-    console.log('[open-terminal] projectPath:', projectPath, '| command:', command);
-    openTerminalWithCommand(projectPath, command);
+    console.log('[open-terminal] projectPath:', projectPath, '| command:', command, '| wslDistro:', wslDistro);
+    openTerminalWithCommand(projectPath, command, wslDistro);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6387,7 +7059,8 @@ app.get('/api/resume-command', (req, res) => {
     } else if (isPiProject(projectId)) {
       command = `pi --session ${sessionId}`;
     } else if (isDshProject(projectId)) {
-      command = dshResumeCommand(sessionId);
+      const dp = getDshProjects().find(p => p.projectId === projectId);
+      command = dshResumeCommand(sessionId, dp ? getDataRootByKey(dp.rootKey) : null);
     } else {
       command = `claude --resume ${sessionId}`;
     }
@@ -6408,13 +7081,16 @@ app.get('/api/projects/:pid/export', async (req, res) => {
     const pid = req.params.pid;
     let sessions = [];
 
+    // 合并映射用于 WSL Claude 项目导出（深链接/重启后可能尚未构建）
+    ensureMergedProjects();
+
     // 获取会话列表
     if (isCodexProject(pid)) {
       const codexProjects = getCodexProjects();
       const cp = codexProjects.find(p => p.projectId === pid);
       if (!cp) return res.status(404).json({ error: 'Project not found' });
       sessions = cp.sessions.filter(s => {
-        const meta = extractCodexSessionMeta(s.filePath, s.sessionId, s.displayName);
+        const meta = extractCodexSessionMeta(s.filePath, s.sessionId, s.displayName, s.sidecarDir);
         return meta && meta.messageCount > 0 && !meta.isDeleted;
       }).map(s => s.sessionId);
     } else if (isOpenCodeProject(pid)) {
@@ -6422,7 +7098,7 @@ app.get('/api/projects/:pid/export', async (req, res) => {
       const op = opencodeProjects.find(p => p.projectId === pid);
       if (!op) return res.status(404).json({ error: 'Project not found' });
       sessions = op.sessions.filter(s => {
-        const meta = readOpenCodeSidecarMeta(s.sessionId);
+        const meta = readOpenCodeSidecarMeta(s.sessionId, op.sidecarDir);
         return !meta.isDeleted;
       }).map(s => s.sessionId);
     } else if (isReasonixProject(pid)) {
@@ -6430,7 +7106,7 @@ app.get('/api/projects/:pid/export', async (req, res) => {
       const rp = reasonixProjects.find(p => p.projectId === pid);
       if (!rp) return res.status(404).json({ error: 'Project not found' });
       sessions = rp.sessions.filter(s => {
-        const meta = extractReasonixSessionMeta(s.filePath, s.sessionId);
+        const meta = extractReasonixSessionMeta(s.filePath, s.sessionId, s.sidecarDir);
         return meta && meta.messageCount > 0 && !meta.isDeleted;
       }).map(s => s.sessionId);
     } else if (isOmpProject(pid)) {
@@ -6438,7 +7114,7 @@ app.get('/api/projects/:pid/export', async (req, res) => {
       const op = ompProjects.find(p => p.projectId === pid);
       if (!op) return res.status(404).json({ error: 'Project not found' });
       sessions = op.sessions.filter(s => {
-        const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, s.sessionId);
+        const sidecar = readSidecarMeta(s.sidecarDir || OMP_SESSION_META_DIR, s.sessionId);
         return !sidecar.isDeleted;
       }).map(s => s.sessionId);
     } else if (isPiProject(pid)) {
@@ -6446,7 +7122,7 @@ app.get('/api/projects/:pid/export', async (req, res) => {
       const pp = piProjects.find(p => p.projectId === pid);
       if (!pp) return res.status(404).json({ error: 'Project not found' });
       sessions = pp.sessions.filter(s => {
-        const sidecar = readSidecarMeta(PI_SESSIONS_DIR, s.sessionId);
+        const sidecar = readSidecarMeta(s.sidecarDir || PI_SESSIONS_DIR, s.sessionId);
         return !sidecar.isDeleted;
       }).map(s => s.sessionId);
     } else if (isDshProject(pid)) {
@@ -6454,14 +7130,28 @@ app.get('/api/projects/:pid/export', async (req, res) => {
       const dp = dshProjects.find(p => p.projectId === pid);
       if (!dp) return res.status(404).json({ error: 'Project not found' });
       sessions = dp.sessions.filter(s => {
-        const sidecar = readSidecarMeta(DSH_SESSIONS_DIR, s.sessionId);
+        const sidecar = readSidecarMeta(s.sidecarDir || DSH_SESSIONS_DIR, s.sessionId);
         return !sidecar.isDeleted;
       }).map(s => s.sessionId);
     } else {
-      const projectDir = path.join(PROJECTS_DIR, pid);
-      if (!fs.existsSync(projectDir)) return res.status(404).json({ error: 'Project not found' });
-      const files = fs.readdirSync(projectDir).filter(f => f.endsWith('.jsonl'));
-      sessions = files.map(f => f.replace('.jsonl', ''));
+      // Claude: include the host project dir and any merged WSL dirs with the
+      // same project id.
+      const claudeDirs = [path.join(PROJECTS_DIR, pid)];
+      const mergedDirs = mergedProjectIds.get(pid) || [];
+      for (const dir of mergedDirs) {
+        if (!claudeDirs.includes(dir)) claudeDirs.push(dir);
+      }
+      if (claudeDirs.length === 1 && !fs.existsSync(claudeDirs[0])) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+      sessions = [];
+      for (const dir of claudeDirs) {
+        try {
+          for (const f of fs.readdirSync(dir).filter(f => f.endsWith('.jsonl'))) {
+            sessions.push(f.replace('.jsonl', ''));
+          }
+        } catch { /* dir doesn't exist */ }
+      }
     }
 
     if (sessions.length === 0) {
@@ -6501,7 +7191,8 @@ app.get('/api/projects/:pid/export', async (req, res) => {
             content = fs.readFileSync(filePath, 'utf-8');
           }
         } else if (isOpenCodeProject(pid)) {
-          const data = getOpenCodeSessionMessages(sid);
+          const ocRec = findOpenCodeSessionRecord(sid);
+          const data = ocRec ? getOpenCodeSessionMessages(sid, ocRec.proj.dbPath, ocRec.proj.sidecarDir) : null;
           if (data) {
             content = JSON.stringify(data, null, 2);
           }
@@ -6526,9 +7217,9 @@ app.get('/api/projects/:pid/export', async (req, res) => {
             content = decodeDshSessionFile(filePath); // 解码后的明文 JSONL
           }
         } else {
-          const jsonlPath = path.join(PROJECTS_DIR, pid, `${sid}.jsonl`);
-          if (fs.existsSync(jsonlPath)) {
-            content = fs.readFileSync(jsonlPath, 'utf-8');
+          const claudeSessionFile = findSessionFile(pid, sid);
+          if (claudeSessionFile && fs.existsSync(claudeSessionFile.file)) {
+            content = fs.readFileSync(claudeSessionFile.file, 'utf-8');
           }
         }
       }
@@ -6553,11 +7244,12 @@ app.get('/api/projects/:pid/export', async (req, res) => {
 
 // 辅助函数：构建 Claude 会话的 Markdown
 function buildClaudeMarkdown(pid, sid) {
-  const jsonlPath = path.join(PROJECTS_DIR, pid, `${sid}.jsonl`);
-  if (!fs.existsSync(jsonlPath)) return null;
+  const sessionFile = findSessionFile(pid, sid);
+  if (!sessionFile || !fs.existsSync(sessionFile.file)) return null;
+  const jsonlPath = sessionFile.file;
 
   const { messages, customNameFromJsonl } = parseSessionMessages(jsonlPath);
-  const sidecar = readSidecarMeta(path.join(PROJECTS_DIR, pid), sid);
+  const sidecar = readSidecarMeta(sessionFile.dir, sid);
   const title = sidecar.customName || customNameFromJsonl || sid;
 
   const lines = [];
@@ -6598,7 +7290,8 @@ function buildClaudeMarkdown(pid, sid) {
 
 // 辅助函数：构建 OpenCode 会话的 Markdown
 function buildOpenCodeMarkdown(sid) {
-  const data = getOpenCodeSessionMessages(sid);
+  const ocRec = findOpenCodeSessionRecord(sid);
+  const data = ocRec ? getOpenCodeSessionMessages(sid, ocRec.proj.dbPath, ocRec.proj.sidecarDir) : null;
   if (!data) return null;
 
   const title = data.customName || data.title || sid;
@@ -6705,11 +7398,12 @@ function extractCodexReasoningSummary(summary) {
 
 // 辅助函数：构建 Reasonix 会话的 Markdown
 function buildReasonixMarkdown(sid) {
-  const filePath = findReasonixSessionFile(sid);
+  const rec = findReasonixSessionRecord(sid);
+  const filePath = rec ? rec.sess.filePath : null;
   if (!filePath || !fs.existsSync(filePath)) return null;
 
   const { messages } = parseReasonixMessages(filePath);
-  const sidecar = readSidecarMeta(REASONIX_SESSION_META_DIR, sid);
+  const sidecar = readSidecarMeta(rec.sess.sidecarDir || REASONIX_SESSION_META_DIR, sid);
   const title = sidecar.customName || sid;
 
   const lines = [];
@@ -6749,11 +7443,12 @@ function buildReasonixMarkdown(sid) {
 
 // 辅助函数：构建 omp 会话的 Markdown
 function buildOmpMarkdown(sid) {
-  const filePath = findOmpSessionFile(sid);
+  const rec = findOmpSessionRecord(sid);
+  const filePath = rec ? rec.sess.filePath : null;
   if (!filePath || !fs.existsSync(filePath)) return null;
 
-  const { messages, customNameFromJsonl } = parseOmpSession(filePath);
-  const sidecar = readSidecarMeta(OMP_SESSION_META_DIR, sid);
+  const { messages, customNameFromJsonl } = parseOmpSession(filePath, rec.sess.sidecarDir);
+  const sidecar = readSidecarMeta(rec.sess.sidecarDir || OMP_SESSION_META_DIR, sid);
   const title = sidecar.customName || customNameFromJsonl || sid;
 
   const lines = [];
@@ -6793,11 +7488,12 @@ function buildOmpMarkdown(sid) {
 
 // 辅助函数：构建 pi 会话的 Markdown
 function buildPiMarkdown(sid) {
-  const filePath = findPiSessionFile(sid);
+  const rec = findPiSessionRecord(sid);
+  const filePath = rec ? rec.sess.filePath : null;
   if (!filePath || !fs.existsSync(filePath)) return null;
 
-  const { messages, customNameFromJsonl } = parsePiSession(filePath);
-  const sidecar = readSidecarMeta(PI_SESSIONS_DIR, sid);
+  const { messages, customNameFromJsonl } = parsePiSession(filePath, rec.sess.sidecarDir);
+  const sidecar = readSidecarMeta(rec.sess.sidecarDir || PI_SESSIONS_DIR, sid);
   const title = sidecar.customName || customNameFromJsonl || sid;
 
   const lines = [];
@@ -6837,13 +7533,14 @@ function buildPiMarkdown(sid) {
 
 // 辅助函数：构建 dsh 会话的 Markdown
 function buildDshMarkdown(sid) {
-  const filePath = findDshSessionFile(sid);
+  const rec = findDshSessionRecord(sid);
+  const filePath = rec ? rec.sess.filePath : null;
   if (!filePath || !fs.existsSync(filePath)) return null;
 
-  const { messages, customNameFromJsonl } = parseDshSession(filePath);
-  const sidecar = readSidecarMeta(DSH_SESSIONS_DIR, sid);
+  const { messages, customNameFromJsonl } = parseDshSession(filePath, rec.sess.sidecarDir);
+  const sidecar = readSidecarMeta(rec.sess.sidecarDir || DSH_SESSIONS_DIR, sid);
   const title = sidecar.customName || customNameFromJsonl || sid;
-  const dshData = readDshSessionData(filePath);
+  const dshData = readDshSessionData(filePath, rec.sess.sidecarDir);
 
   const lines = [];
   lines.push('# Session: ' + title);

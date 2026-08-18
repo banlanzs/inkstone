@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- WSL 支持扩展到全部数据源：自动枚举 `\wsl.localhost` 下所有发行版及 `/home/*`、`/root` 用户目录，动态加载各发行版内的 Claude Code / Codex / OpenCode / Reasonix / OMP / Pi / dsh 会话（含列表、详情、搜索、统计、时间线、标签、导出与 sidecar 管理），不再硬编码发行版
+- OpenCode WSL 数据库通过本地影子副本只读打开，规避 9P UNC 上的 SQLITE_BUSY
+- WSL 项目 ID 与项目名称统一带 `wsl:<发行版>` 标记（包括 Windows 宿主侧指向 `\wsl.localhost` 的项目），会话卡片显示 WSL 徽标，与 Windows 本地项目明确区分
+
 ## [v0.0.5](https://github.com/banlanzs/inkstone/releases/tag/v0.0.5) - 2026-08-13
 
 ### Added

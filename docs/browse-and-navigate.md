@@ -16,7 +16,7 @@ Inkstone 采用**顶部导航 + 双栏（Master-Detail）布局**：左侧为跨
 
 ## 会话列表加载（含 lite 模式）
 
-左侧面板分两阶段拉取全部数据源（Claude / Codex / OpenCode / Reasonix / OMP，含 WSL Claude）会话，存入 `state.allSessions` 后筛选渲染：
+左侧面板分两阶段拉取全部数据源（Claude / Codex / OpenCode / Reasonix / OMP / Pi / dsh，含 WSL 发行版内会话）会话，存入 `state.allSessions` 后筛选渲染：
 
 ```
 App.loadAllSessions()

@@ -467,6 +467,7 @@
   function createSessionCard(session) {
     var card = document.createElement('div');
     card.className = 'session-card';
+    if (session.wslDistro) card.classList.add('wsl-session');
     if (session.isFavorite) card.classList.add('favorited');
     if (state.selectedSession && state.selectedSession.sessionId === session.sessionId &&
         state.selectedSession.projectId === session.projectId &&
@@ -490,6 +491,9 @@
       '<span class="session-star">' + (session.isFavorite ? '&#9733;' : '&#9734;') + '</span>' +
       '<div class="session-card-body">' +
         '<div class="session-card-top">' +
+          (session.wslDistro
+            ? '<span class="session-wsl-badge" title="WSL 发行版: ' + escapeHtml(session.wslDistro) + '">WSL · ' + escapeHtml(session.wslDistro) + '</span>'
+            : '') +
           '<span class="session-name">' + escapeHtml(title) + '</span>' +
           '<span class="session-source ' + escapeHtml(src) + '">' + escapeHtml(sourceLabel) + '</span>' +
         '</div>' +

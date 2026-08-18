@@ -52,7 +52,7 @@ Inkstone 后端在 `server.js` 中提供 14 个 RESTful API 端点。除导出�
 
 ## 2. GET /api/sessions
 
-统一会话列表，聚合全部数据源（含 WSL Claude），供双栏布局左栏。
+统一会话列表，聚合全部数据源（含 WSL 中各发行版的 Claude/Codex/OpenCode/Reasonix/OMP/Pi/dsh 会话），供双栏布局左栏。
 
 **请求**：
 
@@ -75,7 +75,7 @@ Inkstone 后端在 `server.js` 中提供 14 个 RESTful API 端点。除导出�
 | `isFavorite` | boolean | 是否收藏 |
 | `resumeCommand` | string | 恢复命令，如 `claude --resume <id>` |
 | `sourcePath` | string\|null | JSONL 文件路径（OpenCode 为 null，因使用 SQLite） |
-| `wslDistro` | string\|undefined | 仅 WSL Claude 会话存在 |
+| `wslDistro` | string\|undefined | WSL 会话存在（值为发行版名） |
 | `lite` | boolean\|undefined | `true` 表示 lite 占位；cache 命中时返回完整质量不标注 |
 
 **排序**：`isFavorite` 优先，再按 `lastActiveAt` 降序。

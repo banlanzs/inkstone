@@ -63,7 +63,17 @@ Inkstone 不使用数据库，直接读写文件系统，数据分为三层：
 
 ### WSL
 
-WSL 内运行的 Claude Code 会话位于 `//wsl.localhost/{发行版}/home/{用户}/.claude/projects/`。服务器通过 `wsl.exe -l -q` 自动检测发行版（列表 30 秒 TTL 缓存），并将 Linux 路径规范化为 Windows WSL 路径，与 Windows 侧会话合并显示；恢复会话时用 `wsl.exe -d {distro} --cd "{linuxCwd}" -- claude --resume {sid}`。
+服务器会枚举 `\wsl.localhost` 下所有发行版，并为每个发行版扫描 `/home/*` 与 `/root` 用户目录（`wsl.exe -l -q` + UNC 直读兜底，根目录列表 5 分钟 TTL 缓存）。所有数据源都基于这些数据根目录动态拼接，不再硬编码某个发行版：
+
+- Claude Code：`//wsl.localhost/{发行版}{linuxHome}/.claude/projects/`
+- Codex：`//wsl.localhost/{发行版}{linuxHome}/.codex/{sessions,archived_sessions,session_index.jsonl}`
+- OpenCode：`//wsl.localhost/{发行版}{linuxHome}/.local/share/opencode/`（SQLite 先同步到 `~/.inkstone/wsl-opencode/` 本地影子副本再只读打开，9P UNC 直接打开会 SQLITE_BUSY）
+- Reasonix：`//wsl.localhost/{发行版}{linuxHome}/.reasonix/`
+- OMP / Pi：`//wsl.localhost/{发行版}{linuxHome}/.{omp,pi}/agent/sessions/`
+- dsh：`//wsl.localhost/{发行版}{linuxHome}/.dsh/sessions/`
+- Gemini（统计）：`//wsl.localhost/{发行版}{linuxHome}/.gemini/tmp/`
+
+WSL 内的 Linux `cwd` 会规范化为 `//wsl.localhost/{发行版}...` 用于展示与跨发行版去重，同时保留原始 Linux 路径供终端恢复使用；恢复会话时用 `wsl.exe -d "{distro}" --cd "{linuxCwd}" -- <agent resume command>`。
 
 ## Sidecar 元数据
 
@@ -121,7 +131,7 @@ WSL 内运行的 Claude Code 会话位于 `//wsl.localhost/{发行版}/home/{用
 - **失效条件**：JSONL 或对应 sidecar 文件的 `mtimeMs` 变化；`PUT /meta` 写入后主动 `delete(cacheKey)`
 - **读取流程**：`stat` 两个文件的 `mtimeMs`，与缓存一致则直接返回，不一致则重新解析 JSONL + sidecar 并更新
 - **lite 路径**：`scanProjectSessionsLite()` 只用 `stat` + sidecar 构造占位 meta（不整文件解析）；缓存命中则直接复用完整 meta，且 lite 占位结果不写入缓存，避免污染
-- **TTL 缓存**：Codex 项目列表（`codexProjectCache`）与 WSL 发行版列表均 30 秒 TTL 自动失效；Codex 会话首行只读 4KB（`readCodexSessionHead()`）
+- **TTL 缓存**：Codex/OpenCode/Reasonix/omp/pi/dsh 项目列表均为 30 秒 TTL；WSL 数据根目录列表为 5 分钟 TTL 并持久化到 `~/.inkstone/wsl-roots.json`；Codex 会话首行只读 256KB（`readCodexSessionHead()`）
 
 **注意**：统计（`/api/stats`）与搜索（`/api/search`）不走此缓存，每次请求全量扫描。
 
