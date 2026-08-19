@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [v0.0.6](https://github.com/banlanzs/inkstone/releases/tag/v0.0.6) - 2026-08-19
 
 ### Added
 - WSL 支持扩展到全部数据源：自动枚举 `\wsl.localhost` 下所有发行版及 `/home/*`、`/root` 用户目录，动态加载各发行版内的 Claude Code / Codex / OpenCode / Reasonix / OMP / Pi / dsh 会话（含列表、详情、搜索、统计、时间线、标签、导出与 sidecar 管理），不再硬编码发行版

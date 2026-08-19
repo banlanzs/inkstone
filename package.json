@@ -1,6 +1,6 @@
 {
   "name": "@banlan/inkstone",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "Browse and manage conversation history from Claude Code, Codex CLI, OpenCode, Reasonix, Oh My PI (omp), Pi, and DeepSeek Harness (dsh)",
   "main": "server.js",
   "publishConfig": {
