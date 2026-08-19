@@ -787,6 +787,31 @@ function parseSessionMessages(filePath) {
   return { messages: merged, customNameFromJsonl };
 }
 
+/**
+ * Canonical per-session token usage shape used by the detail API.
+ * Field names match the frontend display: input / output / cacheRead / cacheWrite.
+ */
+function emptyUsageTotals() {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+}
+
+/**
+ * Aggregate Anthropic-style usage attached to parsed assistant messages.
+ * Claude sessions carry `input_tokens`, `output_tokens`,
+ * `cache_creation_input_tokens` and `cache_read_input_tokens`.
+ */
+function usageTotalsFromMessages(messages) {
+  const totals = emptyUsageTotals();
+  for (const msg of messages || []) {
+    if (msg.type !== 'assistant' || !msg.usage) continue;
+    totals.input += msg.usage.input_tokens || 0;
+    totals.output += msg.usage.output_tokens || 0;
+    totals.cacheRead += msg.usage.cache_read_input_tokens || 0;
+    totals.cacheWrite += msg.usage.cache_creation_input_tokens || 0;
+  }
+  return totals;
+}
+
 function formatUserMessage(obj) {
   const msg = {
     type: 'user',
@@ -1763,6 +1788,52 @@ function parseCodexMessages(filePath) {
 }
 
 /**
+ * Extract Codex token usage from raw events.
+ *
+ * Codex `event_msg`/`token_count` rows normally carry cumulative
+ * `total_token_usage`, so the final row is used directly to avoid
+ * double-counting. Older files only expose per-event `last_token_usage`,
+ * in which case the rows are summed.
+ */
+function usageTotalsFromCodexEvents(rawEvents) {
+  const toNum = (value) => {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const readUsage = (u) => ({
+    input: toNum(u.input_tokens),
+    output: toNum(u.output_tokens),
+    cacheRead: toNum(u.cached_input_tokens != null ? u.cached_input_tokens : u.cache_read_input_tokens),
+    cacheWrite: toNum(
+      u.cache_creation_input_tokens != null ? u.cache_creation_input_tokens
+        : (u.cache_write_input_tokens != null ? u.cache_write_input_tokens : u.cache_write_tokens)
+    ),
+  });
+
+  const totals = emptyUsageTotals();
+  let lastCumulative = null;
+
+  for (const evt of rawEvents || []) {
+    if (evt.type !== 'event_msg') continue;
+    const p = evt.payload || {};
+    if (p.type !== 'token_count' || !p.info) continue;
+
+    if (p.info.total_token_usage && typeof p.info.total_token_usage === 'object') {
+      lastCumulative = p.info.total_token_usage;
+    } else if (p.info.last_token_usage && typeof p.info.last_token_usage === 'object') {
+      const u = readUsage(p.info.last_token_usage);
+      totals.input += u.input;
+      totals.output += u.output;
+      totals.cacheRead += u.cacheRead;
+      totals.cacheWrite += u.cacheWrite;
+    }
+  }
+
+  if (lastCumulative) return readUsage(lastCumulative);
+  return totals;
+}
+
+/**
  * Check if a project ID is a Codex project.
  */
 function isCodexProject(pid) {
@@ -2171,6 +2242,8 @@ function getOpenCodeSessionMessages(sessionId, dbPath, sidecarDir) {
       tokensInput: session.tokens_input || 0,
       tokensOutput: session.tokens_output || 0,
       tokensReasoning: session.tokens_reasoning || 0,
+      tokensCacheRead: session.tokens_cache_read || 0,
+      tokensCacheWrite: session.tokens_cache_write || 0,
       cost: session.cost || 0,
       created: new Date(session.time_created).toISOString(),
       modified: new Date(session.time_updated).toISOString(),
@@ -2179,6 +2252,12 @@ function getOpenCodeSessionMessages(sessionId, dbPath, sidecarDir) {
       isFavorite: sidecar.isFavorite || false,
       messages: result,
       messageCount: result.length,
+      usageTotals: {
+        input: session.tokens_input || 0,
+        output: session.tokens_output || 0,
+        cacheRead: session.tokens_cache_read || 0,
+        cacheWrite: session.tokens_cache_write || 0,
+      },
     };
   } catch (err) {
     console.error('Failed to get OpenCode session:', err.message);
@@ -4958,6 +5037,7 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
         source,
         sessionMeta,
         rawEvents,
+        usageTotals: usageTotalsFromCodexEvents(rawEvents),
         customName: sidecar.customName || null,
         tags: sidecar.tags || [],
         isFavorite: sidecar.isFavorite || false,
@@ -5009,6 +5089,7 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
       return res.json({
         source: 'reasonix',
         messages,
+        usageTotals: emptyUsageTotals(),
         model: reasonixBranchMetaField(branchMeta, 'model', 'Model'),
         customName,
         tags,
@@ -5039,6 +5120,7 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
       return res.json({
         source: 'omp',
         messages,
+        usageTotals: ompData && ompData.usageTotals ? ompData.usageTotals : emptyUsageTotals(),
         model: ompData && ompData.model || null,
         customName,
         tags,
@@ -5069,6 +5151,7 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
       return res.json({
         source: 'pi',
         messages,
+        usageTotals: piData && piData.usageTotals ? piData.usageTotals : emptyUsageTotals(),
         model: piData && piData.model || null,
         customName,
         tags,
@@ -5099,6 +5182,7 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
       return res.json({
         source: 'dsh',
         messages,
+        usageTotals: dshData && dshData.usageTotals ? dshData.usageTotals : emptyUsageTotals(),
         model: dshData && dshData.model || null,
         customName,
         tags,
@@ -5118,6 +5202,10 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
     }
 
     const { messages, customNameFromJsonl } = parseSessionMessages(sessionFile.file);
+
+    // Token usage is aggregated across all messages before pagination so the
+    // header total stays the same regardless of the page being viewed.
+    const usageTotals = usageTotalsFromMessages(messages);
 
     // Sidecar meta
     const sidecar = readSidecarMeta(sessionFile.dir, req.params.sid);
@@ -5149,6 +5237,7 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
         tags,
         isFavorite,
         messages: sliced,
+        usageTotals,
         fileChanges,
         totalMessages,
         page,
@@ -5163,6 +5252,7 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
       tags,
       isFavorite,
       messages,
+      usageTotals,
       fileChanges,
       totalMessages,
       page: 1,

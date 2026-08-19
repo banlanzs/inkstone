@@ -829,6 +829,30 @@ body {
   flex-wrap: wrap;
 }
 
+.chat-token-usage {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-token-usage-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.chat-token-usage-label {
+  color: var(--text-muted);
+}
+
+.chat-token-usage-value {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
 .tags-display {
   display: inline-flex;
   gap: 4px;

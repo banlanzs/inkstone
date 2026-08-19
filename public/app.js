@@ -56,6 +56,7 @@
     dom.refreshSessionsBtn = $('#refreshSessionsBtn');
     dom.chatTitle = $('#chatTitle');
     dom.chatMeta = $('#chatMeta');
+    dom.chatTokenUsage = $('#chatTokenUsage');
     dom.chatTags = $('#chatTags');
     dom.chatMessages = $('#chatMessages');
     dom.messagesContainer = $('#messagesContainer');
@@ -127,6 +128,19 @@
     const hh = String(d.getHours()).padStart(2, '0');
     const min = String(d.getMinutes()).padStart(2, '0');
     return mm + '/' + dd + ' ' + hh + ':' + min;
+  }
+
+  function formatTokenNumber(value) {
+    var n = Number(value);
+    if (!isFinite(n) || n < 0) n = 0;
+    return Math.round(n).toLocaleString('en-US');
+  }
+
+  function tokenUsageItem(label, value) {
+    return '<span class="chat-token-usage-item">' +
+      '<span class="chat-token-usage-label">' + label + '</span>' +
+      '<span class="chat-token-usage-value">' + formatTokenNumber(value) + '</span>' +
+    '</span>';
   }
 
   /**
@@ -772,6 +786,21 @@
       if (data.totalMessages) parts.push(data.totalMessages + ' messages');
       if (session.source) parts.push(SOURCE_LABELS[session.source] || session.source);
       dom.chatMeta.textContent = parts.join(' | ');
+    }
+
+    if (dom.chatTokenUsage) {
+      var usage = data.usageTotals || null;
+      if (usage && (usage.input > 0 || usage.output > 0 || usage.cacheRead > 0 || usage.cacheWrite > 0)) {
+        dom.chatTokenUsage.innerHTML =
+          tokenUsageItem('Input', usage.input) +
+          tokenUsageItem('Output', usage.output) +
+          tokenUsageItem('Cache read', usage.cacheRead) +
+          tokenUsageItem('Cache write', usage.cacheWrite);
+        dom.chatTokenUsage.title = 'Tokens used in this session';
+      } else {
+        dom.chatTokenUsage.innerHTML = '';
+        dom.chatTokenUsage.removeAttribute('title');
+      }
     }
 
     if (dom.chatTags) {
