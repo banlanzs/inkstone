@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.0.7](https://github.com/banlanzs/inkstone/releases/tag/v0.0.7) - 2026-08-19
+
+### Added
+- 会话详情页 `chat-meta-bar` 显示本次会话 token 消耗，包含 Input / Output / Cache read / Cache write，覆盖 Claude Code、Codex、OpenCode、omp、pi、dsh 数据源
+
 ## [v0.0.6](https://github.com/banlanzs/inkstone/releases/tag/v0.0.6) - 2026-08-19
 
 ### Added
