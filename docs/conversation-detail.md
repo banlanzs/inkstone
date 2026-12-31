@@ -19,7 +19,7 @@
 
 **用户轮 (User)**：角色标签、时间戳、Markdown 文本（marked.js）；`text` 为空或纯空白时不渲染。
 
-**助手轮 (Assistant)**：模型名标签、时间戳、Token 用量（output_tokens），内容按 block 渲染：
+**助手轮 (Assistant)**：模型名标签、时间戳、当前消息可用的 Token 用量（包括输出与缓存读写），内容按 block 渲染：
 
 | Block | 渲染方式 |
 |-------|---------|
@@ -28,6 +28,10 @@
 | `tool_use` | 可折叠，显示工具名，展开显示 JSON 格式的输入参数 |
 
 折叠交互：点击标题行切换 `show` 类控制内容区，箭头图标旋转（`arrow` + `open`）指示状态。
+
+## 会话用量
+
+详情头部使用接口返回的整会话 `usageTotals`，包含输入、输出、缓存读取和缓存写入。分页只影响消息列表。Codex 消息徽标使用当轮用量，取 `last_token_usage` 或相邻累计快照的增量。详细统计口径见 [统计面板](stats.md)。
 
 ## 连续 assistant 合并
 

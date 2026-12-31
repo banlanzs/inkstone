@@ -33,15 +33,21 @@
             <button id="batchModeBtn" class="btn-icon-sm" title="Batch select">&#9744;</button>
             <button id="groupToggleBtn" class="btn-icon-sm" title="Toggle grouped view">&#9776;</button>
           </div>
-          <select id="sourceFilter" class="filter-select">
-            <option value="all">All Sources</option>
-            <option value="claude">Claude</option>
-            <option value="codex">Codex</option>
-            <option value="opencode">OpenCode</option>
-            <option value="reasonix">Reasonix</option>
-            <option value="omp">OMP</option>
-            <option value="pi">Pi</option>
-          </select>
+          <div class="session-filter-row">
+            <select id="sourceFilter" class="filter-select">
+              <option value="all">All Sources</option>
+              <option value="claude">Claude</option>
+              <option value="codex">Codex</option>
+              <option value="opencode">OpenCode</option>
+              <option value="reasonix">Reasonix</option>
+              <option value="omp">OMP</option>
+              <option value="pi">Pi</option>
+              <option value="pidesk">PI-Desktop</option>
+              <option value="dsh">DSH</option>
+              <option value="workbuddy">WorkBuddy</option>
+            </select>
+            <button id="clearProjectFilterBtn" type="button" class="btn-sm hidden" title="Clear project filter">Clear project</button>
+          </div>
           <div id="batchToolbar" class="batch-toolbar hidden">
             <button id="batchSelectAllBtn" class="btn-sm" title="Select all visible">Select All</button>
             <button id="batchDeleteBtn" class="btn-sm btn-danger-subtle" title="Delete selected">&#128465; Delete Selected</button>
@@ -176,14 +182,14 @@
         <div id="statsView" class="detail-view">
           <div class="view-header">
             <h2>Token Usage Statistics</h2>
-            <select id="statsProjectFilter" class="filter-select">
+            <select id="statsProjectFilter" class="filter-select" aria-label="Statistics project">
               <option value="">All Projects</option>
             </select>
           </div>
           <div id="statsContent" class="stats-content">
             <div class="stats-cards" id="statsCards"></div>
             <div class="stats-chart-section">
-              <h3>Daily Token Usage</h3>
+              <h3>Daily Output Tokens</h3>
               <canvas id="tokenChart" width="800" height="300"></canvas>
             </div>
             <div class="stats-breakdown" id="statsBreakdown"></div>

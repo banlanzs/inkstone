@@ -15,7 +15,7 @@ Inkstone 提供三种搜索方式：
 **行为：**
 - 输入关键词 300ms 防抖后自动搜索，可用下拉框限定到特定项目
 - 请求 `GET /api/search?q=keyword&project=pid`（`project` 可选）
-- 后端逐行扫描各数据源的会话文件（Claude Code / Codex / OpenCode / Reasonix / OMP 五数据源），大小写不敏感 `indexOf` 匹配，最多返回 50 条
+- 后端逐行扫描各数据源的会话文件（Claude Code / Codex / OpenCode / Reasonix / OMP / Pi / DSH / WorkBuddy 数据源），大小写不敏感 `indexOf` 匹配，最多返回 50 条
 
 **结果展示：**
 - 每条结果包含：`[项目名] 会话名` → 命中上下文（前后各 50 字符）→ 时间

@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-GitHub 风格的活跃度热力图，以日历格子展示每天的会话活跃程度：横轴为周、纵轴为周一到周日，颜色深浅代表当日活跃度，默认展示最近 3 个月数据。覆盖五数据源（Claude Code / Codex / OpenCode / Reasonix / OMP），按会话创建日期归入对应日期；Token 用量由 JSONL 中 assistant 消息的 `usage` 字段聚合。
+GitHub 风格的活跃度热力图，以日历格子展示每天的会话活跃程度：横轴为周、纵轴为周一到周日，颜色深浅代表当日活跃度，默认展示最近 3 个月数据。覆盖数据源（Claude Code / Codex / OpenCode / Reasonix / OMP / Pi / DSH / WorkBuddy），按会话创建日期归入对应日期；Token 用量由 JSONL 中 assistant 消息的 `usage` 字段聚合。
 
 ## 热力图与交互
 

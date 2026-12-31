@@ -16,7 +16,7 @@ Inkstone 采用**顶部导航 + 双栏（Master-Detail）布局**：左侧为跨
 
 ## 会话列表加载（含 lite 模式）
 
-左侧面板分两阶段拉取全部数据源（Claude / Codex / OpenCode / Reasonix / OMP / Pi / dsh，含 WSL 发行版内会话）会话，存入 `state.allSessions` 后筛选渲染：
+左侧面板分两阶段拉取全部数据源（Claude / Codex / OpenCode / Reasonix / OMP / Pi / dsh / WorkBuddy，含 WSL 发行版内会话）会话，存入 `state.allSessions` 后筛选渲染：
 
 ```
 App.loadAllSessions()
@@ -30,7 +30,7 @@ lite 请求失败时回退直接请求完整接口；`_sessionsLoadGen` 防止�
 
 ## 源筛选 / 数据源分组
 
-`#sourceFilter` 下拉框按 `source` 字段过滤：**All Sources / Claude / Codex / OpenCode / Reasonix / OMP**，选择后 `applyFilters()` 重渲染并更新 `#sessionCount` 徽章。会话按 `source` 归属数据源分组，卡片来源标签文案取自 `SOURCE_LABELS`：`claude → Claude Code`、`codex → Codex`、`opencode → OpenCode`、`reasonix → Reasonix`、`omp → OMP`。
+`#sourceFilter` 下拉框按 `source` 字段过滤：**All Sources / Claude / Codex / OpenCode / Reasonix / OMP / WorkBuddy**，选择后 `applyFilters()` 重渲染并更新 `#sessionCount` 徽章。会话按 `source` 归属数据源分组，卡片来源标签文案取自 `SOURCE_LABELS`：`claude → Claude Code`、`codex → Codex`、`opencode → OpenCode`、`reasonix → Reasonix`、`omp → OMP`、`workbuddy → WorkBuddy`。
 
 ## 列表内搜索
 

@@ -2,7 +2,7 @@
 
 ## 概述
 
-Inkstone 是本地 Web 应用，用于浏览与管理五个 AI 编程助手（Claude Code、Codex、OpenCode、Reasonix、Oh My PI/omp）的对话历史。直接读取本地会话文件，无数据库、零构建、零配置。
+Inkstone 是本地 Web 应用，用于浏览与管理多个 AI 编程助手（Claude Code、Codex、OpenCode、Reasonix、Oh My PI/omp、Pi、PI-Desktop、DeepSeek Harness/dsh、WorkBuddy）的对话历史。直接读取本地会话文件，无数据库、零构建、零配置。
 
 ## 技术栈
 
@@ -19,7 +19,7 @@ Inkstone 是本地 Web 应用，用于浏览与管理五个 AI 编程助手（Cl
 
 ```
 inkstone/
-  server.js                 # 后端：Express + 全部 API + 五数据源解析（单文件）
+  server.js                 # 后端：Express + 全部 API + 全数据源解析（单文件）
   bin/cli.js                # CLI 入口
   public/
     index.html              # SPA 入口：topNav + 双栏布局 + 弹窗
@@ -63,7 +63,7 @@ server.js
   │   ├── extractSessionMeta / scanProjectSessions（含缓存）
   │   ├── parseSessionMessages（含消息合并）/ formatUser·AssistantMessage
   │   └── extractFileChanges（Edit/Write 提取）
-  ├── 五数据源解析（各自独立函数组，统一输出内部会话格式）
+  ├── 全数据源解析（各自独立函数组，统一输出内部会话格式）
   │   ├── Claude：getProjectPath + 项目扫描/会话解析（WSL 目录）
   │   ├── Codex：readCodexSessionIndex / findCodexJsonlFiles / listCodexProjects /
   │   │          extractCodexSessionMeta / parseCodexMessages

@@ -42,6 +42,8 @@ window.Stats = (function () {
 
   let modelChartMode = 'cost'; // 'cost' or 'tokens'
   let cachedByModelData = [];
+  const statsProjects = new Map();
+  let requestId = 0;
 
   /**
    * Initialize the stats module: cache DOM elements, bind listeners.
@@ -85,19 +87,17 @@ window.Stats = (function () {
    * @param {string|null} projectId - optional project ID to filter
    */
   async function show(projectId) {
+    var request = ++requestId;
     // Navigate to stats view
     if (window.App && typeof window.App.showView === 'function') {
       window.App.showView('stats');
     }
 
     // Update URL
-    if (window.Router && window.Router.navigate) {
+    if (window.Router && window.Router.navigate && !(window.App && window.App._routerDriven)) {
       var statsHash = projectId ? '#/stats/' + encodeURIComponent(projectId) : '#/stats';
       window.Router.navigate(statsHash);
     }
-
-    // Populate project filter dropdown
-    populateProjectFilter(projectId);
 
     // Fetch stats from API
     try {
@@ -106,22 +106,28 @@ window.Stats = (function () {
         url += '?project=' + encodeURIComponent(projectId);
       }
 
-      var data;
-      if (window.App && typeof window.App.api === 'function') {
-        data = await window.App.api(url);
-      } else {
-        var res = await fetch(url);
-        data = await res.json();
-      }
-
+      var app = window.App;
+      var projectsRequest = app && app.api ? app.api('/api/projects').catch(function (err) {
+        console.warn('Failed to load project catalog:', err);
+        return [];
+      }) : [];
+      var statsRequest = app && app.api ? app.api(url) : fetch(url).then(function (res) { return res.json(); });
+      var [data, projects] = await Promise.all([statsRequest, projectsRequest]);
+      if (request !== requestId) return;
+      if (!projectId) statsProjects.clear();
+      (data.byProject || []).forEach(function (p) { statsProjects.set(p.projectId, p); });
+      populateProjectFilter(projectId, projects || []);
       renderSummaryCards(data);
       renderDailyChart(data.daily || []);
       renderBreakdown(data);
     } catch (err) {
+      if (request !== requestId) return;
       console.error('Failed to load stats:', err);
       if (statsCards) {
         statsCards.innerHTML = '<p style="color: var(--text-muted);">Failed to load statistics.</p>';
       }
+      renderDailyChart([]);
+      renderBreakdown({});
     }
   }
 
@@ -129,24 +135,51 @@ window.Stats = (function () {
   // Populate project filter
   // -----------------------------------------------------------------------
 
-  function populateProjectFilter(selectedProjectId) {
+  function populateProjectFilter(selectedProjectId, projects) {
     if (!statsProjectFilter) return;
 
-    var projects = (window.App && window.App.state && window.App.state.projects) || [];
-    var currentValue = selectedProjectId !== undefined ? selectedProjectId : statsProjectFilter.value;
+    var catalog = new Map();
+    projects.forEach(function (p) {
+      var ids = p.ids || [p.id];
+      ids.forEach(function (id) {
+        if (!id) return;
+        catalog.set(id, {
+          source: p.source || '',
+          name: (p.shortName || p.name || id) + (ids.length > 1 ? ' (' + id + ')' : ''),
+        });
+      });
+    });
+
+    // Stats rows contain the exact IDs used by /api/stats. Keep them as a
+    // fallback for projects omitted by a stale or lite project catalog.
+    statsProjects.forEach(function (p, id) {
+      if (!id || catalog.has(id)) return;
+      catalog.set(id, {
+        source: p.source || '',
+        name: p.projectName || id,
+      });
+    });
+
+    var sessions = window.App && window.App.state ? window.App.state.allSessions : [];
+    (sessions || []).forEach(function (s) {
+      if (!s.projectId || catalog.has(s.projectId)) return;
+      catalog.set(s.projectId, { source: s.source, name: s.projectDir || s.projectId });
+    });
+    if (selectedProjectId && !catalog.has(selectedProjectId)) {
+      catalog.set(selectedProjectId, { name: selectedProjectId });
+    }
 
     statsProjectFilter.innerHTML = '<option value="">All Projects</option>';
 
-    projects.forEach(function (p) {
+    catalog.forEach(function (p, id) {
       var opt = document.createElement('option');
-      opt.value = p.id;
-      opt.textContent = p.shortName || p.name || p.id;
+      opt.value = id;
+      var sourceLabel = sourceLabelFor(p.source);
+      opt.textContent = sourceLabel ? p.name + ' · ' + sourceLabel : p.name;
       statsProjectFilter.appendChild(opt);
     });
 
-    if (currentValue) {
-      statsProjectFilter.value = currentValue;
-    }
+    statsProjectFilter.value = selectedProjectId || '';
   }
 
   // -----------------------------------------------------------------------
@@ -157,14 +190,20 @@ window.Stats = (function () {
     if (!statsCards) return;
 
     var totalTokens = data.totalTokens || {};
-    var inputTokens = totalTokens.input || 0;
-    var outputTokens = totalTokens.output || 0;
+    var inputTokens = usageValue(totalTokens, 'input');
+    var outputTokens = usageValue(totalTokens, 'output');
+    var cacheReadTokens = usageValue(totalTokens, 'cacheRead');
+    var cacheWriteTokens = usageValue(totalTokens, 'cacheWrite');
     var totalSessions = data.totalSessions || 0;
     var totalMessages = data.totalMessages || 0;
+    var totalCredits = usageValue(data, 'totalCredits');
 
     statsCards.innerHTML =
       createCard('Total Input Tokens', formatTokenCount(inputTokens)) +
       createCard('Total Output Tokens', formatTokenCount(outputTokens)) +
+      createCard('Cache Read Tokens', formatTokenCount(cacheReadTokens)) +
+      createCard('Cache Write Tokens', formatTokenCount(cacheWriteTokens)) +
+      (totalCredits > 0 ? createCard('Total Credits', formatCredits(totalCredits)) : '') +
       createCard('Total Sessions', formatNumber(totalSessions)) +
       createCard('Total Messages', formatNumber(totalMessages));
   }
@@ -317,27 +356,40 @@ window.Stats = (function () {
 
     var byProject = data.byProject || [];
     var byModel = data.byModel || [];
-
+    var byAgent = data.byAgent || {};
+    var projectHasCredits = byProject.some(function (project) {
+      return usageValue(project, 'credits') > 0;
+    });
+    var agentHasCredits = Object.values(byAgent).some(function (agent) {
+      return usageValue(agent, 'credits') > 0;
+    });
     var html = '';
 
     // By Project table
-    html += '<div class="breakdown-section">';
+    html += '<div class="breakdown-section project-analytics">';
     html += '<h3>By Project</h3>';
     if (byProject.length === 0) {
       html += '<p class="no-data">No project data</p>';
     } else {
       html += '<table class="breakdown-table">';
-      html += '<thead><tr><th>Project</th><th>Input Tokens</th><th>Output Tokens</th></tr></thead>';
+      html += '<thead><tr><th>Project</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th>' +
+        (projectHasCredits ? '<th>Credits</th>' : '') + '</tr></thead>';
       html += '<tbody>';
       byProject.forEach(function (p) {
-        var canNavigate = p.source !== 'gemini';
+        var canNavigate = p.projectId && p.source !== 'gemini' && !p.projectId.startsWith('gemini:');
+        var name = escapeHtml(shortenProjectName(p.projectName || p.projectId || ''));
+        var source = sourceLabelFor(p.source);
         html +=
-          '<tr' + (canNavigate ? ' class="clickable-row" data-project="' + escapeHtml(p.projectId || '') + '"' : '') + '>' +
+          '<tr' + (canNavigate ? ' class="clickable-row" data-project="' + escapeHtml(p.projectId || '') + '" data-source="' + escapeHtml(p.source || '') + '"' : '') + '>' +
             '<td title="' + escapeHtml(p.projectName || '') + '">' +
-              escapeHtml(shortenProjectName(p.projectName || p.projectId || '')) +
+              (canNavigate ? '<button type="button" class="stats-project-link">' + name + '</button>' : name) +
+              (source ? '<span class="stats-project-source">' + escapeHtml(source) + '</span>' : '') +
             '</td>' +
-            '<td>' + formatTokenCount(p.input || 0) + '</td>' +
-            '<td>' + formatTokenCount(p.output || 0) + '</td>' +
+            '<td>' + formatTokenCount(usageValue(p, 'input')) + '</td>' +
+            '<td>' + formatTokenCount(usageValue(p, 'output')) + '</td>' +
+            '<td>' + formatTokenCount(usageValue(p, 'cacheRead')) + '</td>' +
+            '<td>' + formatTokenCount(usageValue(p, 'cacheWrite')) + '</td>' +
+            (projectHasCredits ? '<td>' + formatCredits(usageValue(p, 'credits')) + '</td>' : '') +
           '</tr>';
       });
       html += '</tbody></table>';
@@ -369,14 +421,43 @@ window.Stats = (function () {
     }
     html += '</div>';
 
+    // By Agent table
+    html += '<div class="breakdown-section agent-analytics">';
+    html += '<h3>By Agent</h3>';
+    var agentEntries = Object.entries(byAgent);
+    if (agentEntries.length === 0) {
+      html += '<p class="no-data">No agent data</p>';
+    } else {
+      html += '<table class="breakdown-table">';
+      html += '<thead><tr><th>Agent</th><th>Sessions</th><th>Messages</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th>' +
+        (agentHasCredits ? '<th>Credits</th>' : '') + '</tr></thead>';
+      html += '<tbody>';
+      agentEntries.forEach(function (entry) {
+        var source = entry[0];
+        var stats = entry[1] || {};
+        html += '<tr>' +
+          '<td>' + escapeHtml(sourceLabelFor(source) || source) + '</td>' +
+          '<td>' + formatNumber(stats.totalSessions || 0) + '</td>' +
+          '<td>' + formatNumber(stats.totalMessages || 0) + '</td>' +
+          '<td>' + formatTokenCount(usageValue(stats, 'input')) + '</td>' +
+          '<td>' + formatTokenCount(usageValue(stats, 'output')) + '</td>' +
+          '<td>' + formatTokenCount(usageValue(stats, 'cacheRead')) + '</td>' +
+          '<td>' + formatTokenCount(usageValue(stats, 'cacheWrite')) + '</td>' +
+          (agentHasCredits ? '<td>' + formatCredits(usageValue(stats, 'credits')) + '</td>' : '') +
+        '</tr>';
+      });
+      html += '</tbody></table>';
+    }
+    html += '</div>';
+
     statsBreakdown.innerHTML = html;
 
     if (byModel.length > 0) {
       drawModelDoughnut();
-      
+
       var btnCost = document.getElementById('btnCostMode');
       var btnTokens = document.getElementById('btnTokensMode');
-      
+
       if (btnCost && btnTokens) {
         btnCost.addEventListener('click', function() {
           if (modelChartMode === 'cost') return;
@@ -400,19 +481,10 @@ window.Stats = (function () {
     rows.forEach(function(row) {
       row.addEventListener('click', function() {
         var pId = row.getAttribute('data-project');
-        if (pId) {
-          // Filter session list by project in dual-panel layout
-          if (window.App && window.App.state) {
-            // Set search to project id prefix so list filters
-            var searchInput = document.getElementById('sessionSearchInput');
-            if (searchInput) {
-              searchInput.value = pId;
-              // Trigger filter
-              searchInput.dispatchEvent(new Event('input'));
-            }
-            window.App.showView('welcome');
-            if (window.Router) window.Router.navigate('#/');
-          }
+        var source = row.getAttribute('data-source');
+        if (pId && window.App && typeof window.App.showProjectSessions === 'function') {
+          window.App.showProjectSessions(pId, source);
+          if (window.Router) window.Router.navigate('#/');
         }
       });
     });
@@ -599,6 +671,30 @@ window.Stats = (function () {
   // Utility helpers
   // -----------------------------------------------------------------------
 
+  function usageValue(usage, field) {
+    if (!usage) return 0;
+    var value = usage[field];
+    if (field === 'cacheWrite' && (value === undefined || value === null)) value = usage.cacheCreation;
+    var number = Number(value);
+    return isFinite(number) && number > 0 ? number : 0;
+  }
+
+  function sourceLabelFor(source) {
+    var labels = {
+      claude: 'Claude Code',
+      codex: 'Codex',
+      opencode: 'OpenCode',
+      gemini: 'Gemini',
+      reasonix: 'Reasonix',
+      omp: 'OMP',
+      pi: 'Pi',
+      pidesk: 'PI-Desktop',
+      dsh: 'DSH',
+      workbuddy: 'WorkBuddy',
+    };
+    return labels[source] || source || '';
+  }
+
   function escapeHtml(str) {
     if (window.App && typeof window.App.escapeHtml === 'function') {
       return window.App.escapeHtml(str);
@@ -630,6 +726,11 @@ window.Stats = (function () {
       return (millions % 1 === 0 ? millions.toFixed(0) : millions.toFixed(1)) + 'M';
     }
     return formatNumber(n);
+  }
+
+  function formatCredits(n) {
+    if (typeof n !== 'number' || !isFinite(n)) return '0';
+    return formatNumber(Math.round(n * 100) / 100);
   }
 
   /**

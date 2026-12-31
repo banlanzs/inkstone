@@ -53,11 +53,12 @@ Inkstone 支持浏览、搜索和管理 OpenCode CLI 的对话历史。与 Claud
 
 - `GET /api/projects`：项目响应新增 `source: "opencode"`，ID 如 `opencode:2bf83a6f1318c9a75851ce22014d2185af939cf3`。
 - `GET /api/projects/:pid/sessions/:sid`：返回 `source: "opencode"`、完整 `messages`（含 `parts`）、`model`、Token 统计、`cost`；`fileChanges` 为空数组（OpenCode 不记录文件变更）。
+- `GET /api/stats`：使用 SQLite `session` 的累计用量列，与会话详情的 `usageTotals` 口径一致。消息数单独统计，日和模型用量按会话最近活动日期与会话模型归属。
 - `POST /api/open-terminal`：会话恢复命令为 `opencode -s {sessionId}`。
 
 ## 性能与已知限制
 
-- `getOpenCodeProjects()` 有 30 秒 TTL 缓存，避免频繁查询数据库。
+- 普通项目列表使用 `getOpenCodeProjects()` 的 30 秒缓存。Stats 直接查询会话累计列和消息数，缺失的用量列按零处理。
 - 搜索需遍历所有消息的 `part.data`，性能可能不如 JSONL 文件扫描。
 - `step-start` / `step-finish` 事件当前被忽略；Diff 视图对 OpenCode 会话无效。
 

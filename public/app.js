@@ -18,6 +18,7 @@
     currentMessages: [],
     currentSessionMeta: {},
     activeSearchKeyword: null,
+    projectFilter: null,
     // Batch mode
     batchMode: false,
     selectedSessionKeys: new Set(),  // Set of "source:projectId:sessionId"
@@ -34,7 +35,9 @@
     reasonix: 'Reasonix',
     omp: 'OMP',
     pi: 'Pi',
+    pidesk: 'PI-Desktop',
     dsh: 'DSH',
+    workbuddy: 'WorkBuddy',
   };
 
   // =========================================================================
@@ -52,6 +55,7 @@
     dom.sessionList = $('#sessionList');
     dom.sessionSearchInput = $('#sessionSearchInput');
     dom.sourceFilter = $('#sourceFilter');
+    dom.clearProjectFilterBtn = $('#clearProjectFilterBtn');
     dom.sessionCount = $('#sessionCount');
     dom.refreshSessionsBtn = $('#refreshSessionsBtn');
     dom.chatTitle = $('#chatTitle');
@@ -136,11 +140,26 @@
     return Math.round(n).toLocaleString('en-US');
   }
 
-  function tokenUsageItem(label, value) {
+  function tokenUsageItem(label, value, formatter) {
+    var format = formatter || formatTokenNumber;
     return '<span class="chat-token-usage-item">' +
       '<span class="chat-token-usage-label">' + label + '</span>' +
-      '<span class="chat-token-usage-value">' + formatTokenNumber(value) + '</span>' +
+      '<span class="chat-token-usage-value">' + format(value) + '</span>' +
     '</span>';
+  }
+
+  function formatCredits(value) {
+    var n = Number(value);
+    if (!isFinite(n) || n < 0) n = 0;
+    return n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  }
+
+  function usageValue(usage, field) {
+    if (!usage) return 0;
+    var value = usage[field];
+    if (field === 'cacheWrite' && (value === undefined || value === null)) value = usage.cacheCreation;
+    var number = Number(value);
+    return isFinite(number) && number > 0 ? number : 0;
   }
 
   /**
@@ -294,6 +313,14 @@
       filtered = filtered.filter(function (s) { return s.source === sourceValue; });
     }
 
+    // Project jumps use exact IDs and preserve the existing search/source filters.
+    if (state.projectFilter && state.projectFilter.projectId) {
+      filtered = filtered.filter(function (s) {
+        return s.projectId === state.projectFilter.projectId &&
+          (!state.projectFilter.source || s.source === state.projectFilter.source);
+      });
+    }
+
     // Text search filter: match against title, projectDir, sessionId, tags
     if (searchTerm) {
       filtered = filtered.filter(function (s) {
@@ -320,6 +347,30 @@
     }
 
     renderSessionList();
+  }
+
+  function updateProjectFilterUi() {
+    if (!dom.clearProjectFilterBtn) return;
+    var active = state.projectFilter && state.projectFilter.projectId;
+    dom.clearProjectFilterBtn.classList.toggle('hidden', !active);
+    if (active) {
+      dom.clearProjectFilterBtn.title = 'Clear project filter: ' + state.projectFilter.projectId;
+    } else {
+      dom.clearProjectFilterBtn.title = 'Clear project filter';
+    }
+  }
+
+  function showProjectSessions(projectId, source) {
+    state.projectFilter = projectId ? { projectId: projectId, source: source || null } : null;
+    updateProjectFilterUi();
+    applyFilters();
+    showView('welcome');
+  }
+
+  function clearProjectFilter() {
+    state.projectFilter = null;
+    updateProjectFilterUi();
+    applyFilters();
   }
 
   // =========================================================================
@@ -790,12 +841,18 @@
 
     if (dom.chatTokenUsage) {
       var usage = data.usageTotals || null;
-      if (usage && (usage.input > 0 || usage.output > 0 || usage.cacheRead > 0 || usage.cacheWrite > 0)) {
+      var inputTokens = usageValue(usage, 'input');
+      var outputTokens = usageValue(usage, 'output');
+      var cacheReadTokens = usageValue(usage, 'cacheRead');
+      var cacheWriteTokens = usageValue(usage, 'cacheWrite');
+      var credits = usageValue(data, 'credits');
+      if (usage || credits > 0) {
         dom.chatTokenUsage.innerHTML =
-          tokenUsageItem('Input', usage.input) +
-          tokenUsageItem('Output', usage.output) +
-          tokenUsageItem('Cache read', usage.cacheRead) +
-          tokenUsageItem('Cache write', usage.cacheWrite);
+          tokenUsageItem('Input', inputTokens) +
+          tokenUsageItem('Output', outputTokens) +
+          tokenUsageItem('Cache read', cacheReadTokens) +
+          tokenUsageItem('Cache write', cacheWriteTokens) +
+          (credits > 0 ? tokenUsageItem('Credits', credits, formatCredits) : '');
         dom.chatTokenUsage.title = 'Tokens used in this session';
       } else {
         dom.chatTokenUsage.innerHTML = '';
@@ -1165,6 +1222,9 @@
     if (dom.sourceFilter) {
       dom.sourceFilter.addEventListener('change', applyFilters);
     }
+    if (dom.clearProjectFilterBtn) {
+      dom.clearProjectFilterBtn.addEventListener('click', clearProjectFilter);
+    }
 
     // Session search input
     if (dom.sessionSearchInput) {
@@ -1272,6 +1332,7 @@
     // Initialize button active states
     if (dom.groupToggleBtn) dom.groupToggleBtn.classList.toggle('active', state.listViewMode === 'grouped');
     updateBatchUI();
+    updateProjectFilterUi();
 
     // Load unified session list
     await loadAllSessions();
@@ -1303,6 +1364,7 @@
     formatTime: formatTime,
     updateFavoriteButton: updateFavoriteButton,
     toggleTheme: toggleTheme,
+    showProjectSessions: showProjectSessions,
   };
 
   // =========================================================================

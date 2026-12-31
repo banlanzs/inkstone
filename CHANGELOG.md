@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- 新增 WorkBuddy 数据源：加载、显示、管理 `~/.workbuddy/projects/` 下的会话历史（项目分组、统一列表、对话详情、搜索、统计、时间线、Prompt Library、导出、重命名/标签/收藏/软删除）
+- 实现 WorkBuddy JSONL 会话格式解析：按 `providerData.messageId` 归并同一 step 的 reasoning / assistant message / function_call 为一条 assistant turn、`<user_query>` 提纯与注入标签清理、`ai-title` 标题提取、`function_call_result` → tool 消息、usage 聚合（inputTokens / outputTokens / cached_tokens）
+- 新增 WorkBuddy 积分消耗统计：累加全部步骤的 `providerData.rawUsage.credit`，在会话详情和 `/api/stats` 的每日、项目、模型、Agent 维度返回 `credits`，统计页仅在存在积分时展示积分卡片和列
+- 新增 [WorkBuddy 集成文档](docs/workbuddy-integration.md)；README 数据源表格与功能清单更新为九数据源
+
+### Fixed
+- 积分累计统一四舍五入到两位小数，避免 `0.1 + 0.2` 等浮点尾差进入 API 和页面展示
+
 ## [v0.0.7](https://github.com/banlanzs/inkstone/releases/tag/v0.0.7) - 2026-08-19
 
 ### Added

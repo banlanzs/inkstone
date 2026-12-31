@@ -1,7 +1,7 @@
 {
   "name": "@banlan/inkstone",
   "version": "0.0.7",
-  "description": "Browse and manage conversation history from Claude Code, Codex CLI, OpenCode, Reasonix, Oh My PI (omp), Pi, and DeepSeek Harness (dsh)",
+  "description": "Browse and manage conversation history from Claude Code, Codex CLI, OpenCode, Reasonix, Oh My PI (omp), Pi, PI-Desktop, DeepSeek Harness (dsh), and WorkBuddy",
   "main": "server.js",
   "publishConfig": {
     "access": "public"
@@ -50,7 +50,8 @@
     "diff-viewer",
     "deepseek",
     "deepseek-harness",
-    "dsh"
+    "dsh",
+    "workbuddy"
   ],
   "author": "",
   "license": "CC-BY-NC-SA-4.0",

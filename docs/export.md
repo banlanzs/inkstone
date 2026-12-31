@@ -15,6 +15,8 @@ Markdown 文本由后端生成，按项目数据源自动选择构建函数：
 | OpenCode | `buildOpenCodeMarkdown(sid)` |
 | Reasonix | `buildReasonixMarkdown(sid)` |
 | OMP | `buildOmpMarkdown(sid)` |
+| DSH | `buildDshMarkdown(sid)` |
+| WorkBuddy | `buildWorkbuddyMarkdown(sid)` |
 
 生成格式：标题用 `# Session: {title}`，下方为日期 / 分支元信息；每条消息以 `## User` 或 `## Assistant ({model})` 分隔；thinking block 渲染为引用 + 斜体、截断至 200 字符；tool_use block 仅显示工具名：
 

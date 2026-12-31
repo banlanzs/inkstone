@@ -20,7 +20,7 @@ Inkstone 读取 OpenAI Codex CLI 的本地 JSONL 会话日志，与 Claude Code 
 | `session_meta` | — | 会话元数据：`id`、`cwd`、`model_provider`、`cli_version`、`model` |
 | `event_msg` | `user_message` / `agent_message` | 用户 / AI 消息（`message` 字段） |
 | `event_msg` | `agent_reasoning` | 思考过程（`text` 字段） |
-| `event_msg` | `token_count` | Token 用量（`info.total_token_usage`） |
+| `event_msg` | `token_count` | Token 用量（`info.total_token_usage` 为累计快照，`info.last_token_usage` 为单次用量） |
 | `turn_context` | — | 轮次上下文：`cwd`、`model`、`effort` |
 | `response_item` | — | 原始消息，透传到前端渲染（现代格式主要内容载体） |
 
@@ -38,7 +38,9 @@ Inkstone 读取 OpenAI Codex CLI 的本地 JSONL 会话日志，与 Claude Code 
 | `user_message` | User turn（同 Claude） |
 | `agent_message` | Assistant turn，模型名取自 `turn_context.model` |
 | `agent_reasoning` | 可折叠 Reasoning block |
-| `token_count` | 附加到上个 assistant turn 的 token badge（含 reasoning tokens） |
+| `token_count` | 显示上一个助手轮次的用量，优先用 `last_token_usage`，也可取相邻累计快照的增量 |
+
+详情与 Stats 共用整会话用量规则。存在有效累计快照时取最后一条，纯旧格式累加 `last_token_usage`。每日统计使用可归属到各 UTC 日期的增量。
 
 ## 关键函数（server.js）
 

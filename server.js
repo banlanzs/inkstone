@@ -43,6 +43,10 @@ const PI_SESSION_META_DIR = path.join(PI_SESSIONS_DIR, 'session-meta');
 const DSH_DIR = path.join(os.homedir(), '.dsh');
 const DSH_SESSIONS_DIR = path.join(DSH_DIR, 'sessions');
 const DSH_SESSION_META_DIR = path.join(DSH_SESSIONS_DIR, 'session-meta');
+// WorkBuddy (CodeBuddy 系桌面/CLI): 会话存储在 ~/.workbuddy/projects/<项目slug>/<sessionId>.jsonl
+// （项目目录名为 cwd 的有损编码；会话文件为 JSONL，记录类型见下方 WorkBuddy 数据源一节）
+const WORKBUDDY_DIR = path.join(os.homedir(), '.workbuddy');
+const WORKBUDDY_PROJECTS_DIR = path.join(WORKBUDDY_DIR, 'projects');
 const INKSTONE_CACHE_DIR = path.join(os.homedir(), '.inkstone');
 const WSL_PROJECTS_CACHE_PATH = path.join(INKSTONE_CACHE_DIR, 'wsl-projects.json');
 const WSL_ROOTS_CACHE_PATH = path.join(INKSTONE_CACHE_DIR, 'wsl-roots.json');
@@ -340,7 +344,7 @@ function loadSessionMetaCache() {
       for (const key of Object.keys(parsed)) {
         const value = parsed[key];
         // omp/pi 持久化时剥离了 entries（完整消息），加载后缺失需重新解析
-        if ((key.startsWith('omp:') || key.startsWith('pi:') || key.startsWith('dsh:')) && value && value.data && !value.data.entries) {
+        if ((key.startsWith('omp:') || key.startsWith('pi:') || key.startsWith('dsh:') || key.startsWith('workbuddy:')) && value && value.data && !value.data.entries) {
           continue;
         }
         // 绕过拦截器，避免恢复 1178 个条目时触发 1178 次 scheduleSessionCacheSave
@@ -365,12 +369,13 @@ function saveSessionMetaCache() {
     }
     const obj = {};
     for (const [key, value] of sessionCache) {
-      // omp/pi/dsh 缓存含完整消息 entries（单个可达 6MB），持久化只存元数据
-      if ((key.startsWith('omp:') || key.startsWith('pi:') || key.startsWith('dsh:')) && value && value.data) {
+      // omp/pi/dsh/workbuddy 缓存含完整消息 entries/records（单个可达 6MB），持久化只存元数据
+      if ((key.startsWith('omp:') || key.startsWith('pi:') || key.startsWith('dsh:') || key.startsWith('workbuddy:')) && value && value.data) {
         const metaOnly = Object.assign({}, value);
         metaOnly.data = Object.assign({}, value.data);
         delete metaOnly.data.entries;
         delete metaOnly.data.events; // dsh 缓存字段为 events
+        delete metaOnly.data.records; // workbuddy 缓存字段为 records
         obj[key] = metaOnly;
         continue;
       }
@@ -771,10 +776,12 @@ function parseSessionMessages(filePath) {
         if (!prev.usage) {
           prev.usage = { ...msg.usage };
         } else {
-          prev.usage.input_tokens = (prev.usage.input_tokens || 0) + (msg.usage.input_tokens || 0);
-          prev.usage.output_tokens = (prev.usage.output_tokens || 0) + (msg.usage.output_tokens || 0);
-          prev.usage.cache_creation_input_tokens = (prev.usage.cache_creation_input_tokens || 0) + (msg.usage.cache_creation_input_tokens || 0);
-          prev.usage.cache_read_input_tokens = (prev.usage.cache_read_input_tokens || 0) + (msg.usage.cache_read_input_tokens || 0);
+          const usage = readClaudeUsage(prev.usage);
+          addUsage(usage, readClaudeUsage(msg.usage));
+          prev.usage.input_tokens = usage.input;
+          prev.usage.output_tokens = usage.output;
+          prev.usage.cache_creation_input_tokens = usage.cacheWrite;
+          prev.usage.cache_read_input_tokens = usage.cacheRead;
         }
       }
       // Merge gitBranch
@@ -795,6 +802,49 @@ function emptyUsageTotals() {
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 }
 
+function tokenNumber(value) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
+
+function normalizeUsage(input, output, cacheRead, cacheWrite) {
+  return {
+    input: tokenNumber(input) ?? 0,
+    output: tokenNumber(output) ?? 0,
+    cacheRead: tokenNumber(cacheRead) ?? 0,
+    cacheWrite: tokenNumber(cacheWrite) ?? 0,
+  };
+}
+
+function addUsage(totals, usage) {
+  totals.input += usage.input;
+  totals.output += usage.output;
+  totals.cacheRead += usage.cacheRead;
+  totals.cacheWrite += usage.cacheWrite;
+}
+
+function hasUsage(usage) {
+  return usage.input > 0 || usage.output > 0 || usage.cacheRead > 0 || usage.cacheWrite > 0;
+}
+
+function roundCredits(value) {
+  return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+}
+
+function normalizeCredits(value) {
+  return roundCredits(tokenNumber(value) ?? 0);
+}
+
+function addCredits(totals, credits) {
+  totals.credits = roundCredits((totals.credits || 0) + normalizeCredits(credits));
+}
+
+function readClaudeUsage(usage) {
+  return normalizeUsage(usage.input_tokens, usage.output_tokens,
+    usage.cache_read_input_tokens, usage.cache_creation_input_tokens);
+}
+
 /**
  * Aggregate Anthropic-style usage attached to parsed assistant messages.
  * Claude sessions carry `input_tokens`, `output_tokens`,
@@ -804,10 +854,7 @@ function usageTotalsFromMessages(messages) {
   const totals = emptyUsageTotals();
   for (const msg of messages || []) {
     if (msg.type !== 'assistant' || !msg.usage) continue;
-    totals.input += msg.usage.input_tokens || 0;
-    totals.output += msg.usage.output_tokens || 0;
-    totals.cacheRead += msg.usage.cache_read_input_tokens || 0;
-    totals.cacheWrite += msg.usage.cache_creation_input_tokens || 0;
+    addUsage(totals, readClaudeUsage(msg.usage));
   }
   return totals;
 }
@@ -1184,6 +1231,10 @@ function collectKnownProjectPaths() {
     if (pp.projectPath) known.add(pp.projectPath);
     if (pp.linuxProjectPath) known.add(pp.linuxProjectPath);
   }
+  for (const pdp of getPideskProjects()) {
+    if (pdp.projectPath) known.add(pdp.projectPath);
+    if (pdp.linuxProjectPath) known.add(pdp.linuxProjectPath);
+  }
   for (const dp of getDshProjects()) {
     if (dp.projectPath) known.add(dp.projectPath);
     if (dp.linuxProjectPath) known.add(dp.linuxProjectPath);
@@ -1422,7 +1473,7 @@ function readCodexSessionHead(filePath) {
         }
       }
 
-      if (obj.type === 'session_meta' && obj.payload) {
+      if (obj?.type === 'session_meta' && obj.payload) {
         id = obj.payload.id || id;
         cwd = obj.payload.cwd || cwd;
         model = obj.payload.model || model;
@@ -1434,7 +1485,7 @@ function readCodexSessionHead(filePath) {
           isSubagent = true;
           break;
         }
-      } else if (obj.type === 'turn_context' && obj.payload) {
+      } else if (obj?.type === 'turn_context' && obj.payload) {
         model =
           obj.payload.model ||
           (obj.payload.collaboration_mode &&
@@ -1760,6 +1811,7 @@ function parseCodexMessages(filePath) {
     let obj;
     try { obj = JSON.parse(line); } catch { continue; }
 
+    if (!obj || typeof obj !== 'object') continue;
     if (obj.type === 'session_meta') {
       sessionMeta = obj.payload || {};
       continue;
@@ -1795,42 +1847,66 @@ function parseCodexMessages(filePath) {
  * double-counting. Older files only expose per-event `last_token_usage`,
  * in which case the rows are summed.
  */
-function usageTotalsFromCodexEvents(rawEvents) {
-  const toNum = (value) => {
-    const n = Number(value);
-    return Number.isFinite(n) ? n : 0;
-  };
-  const readUsage = (u) => ({
-    input: toNum(u.input_tokens),
-    output: toNum(u.output_tokens),
-    cacheRead: toNum(u.cached_input_tokens != null ? u.cached_input_tokens : u.cache_read_input_tokens),
-    cacheWrite: toNum(
-      u.cache_creation_input_tokens != null ? u.cache_creation_input_tokens
-        : (u.cache_write_input_tokens != null ? u.cache_write_input_tokens : u.cache_write_tokens)
-    ),
-  });
+function readCodexUsage(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const fields = [
+    usage.input_tokens,
+    usage.output_tokens,
+    usage.cached_input_tokens ?? usage.cache_read_input_tokens,
+    usage.cache_creation_input_tokens ?? usage.cache_write_input_tokens ?? usage.cache_write_tokens,
+  ];
+  if (!fields.some(value => tokenNumber(value) !== null)) return null;
+  return normalizeUsage(...fields);
+}
 
-  const totals = emptyUsageTotals();
-  let lastCumulative = null;
+function collectCodexUsage(rawEvents) {
+  const snapshots = [];
+  const legacy = [];
+  const legacyTotals = emptyUsageTotals();
+  for (const event of rawEvents) {
+    const payload = event.payload;
+    if (event.type !== 'event_msg' || payload?.type !== 'token_count' || !payload.info) continue;
 
-  for (const evt of rawEvents || []) {
-    if (evt.type !== 'event_msg') continue;
-    const p = evt.payload || {};
-    if (p.type !== 'token_count' || !p.info) continue;
-
-    if (p.info.total_token_usage && typeof p.info.total_token_usage === 'object') {
-      lastCumulative = p.info.total_token_usage;
-    } else if (p.info.last_token_usage && typeof p.info.last_token_usage === 'object') {
-      const u = readUsage(p.info.last_token_usage);
-      totals.input += u.input;
-      totals.output += u.output;
-      totals.cacheRead += u.cacheRead;
-      totals.cacheWrite += u.cacheWrite;
+    const cumulative = readCodexUsage(payload.info.total_token_usage);
+    if (cumulative) {
+      snapshots.push({ timestamp: event.timestamp, usage: cumulative });
+    } else {
+      const usage = readCodexUsage(payload.info.last_token_usage);
+      if (!usage) continue;
+      legacy.push({ timestamp: event.timestamp, usage });
+      addUsage(legacyTotals, usage);
     }
   }
 
-  if (lastCumulative) return readUsage(lastCumulative);
-  return totals;
+  const last = snapshots[snapshots.length - 1];
+  return last
+    ? { totals: last.usage, samples: snapshots, cumulative: true }
+    : { totals: legacyTotals, samples: legacy, cumulative: false };
+}
+
+function codexUsageIncrements(samples) {
+  const increments = [];
+  const remaining = { ...samples[samples.length - 1].usage };
+  for (let i = samples.length - 1; i >= 0; i--) {
+    const previous = samples[i - 1]?.usage;
+    const usage = emptyUsageTotals();
+    // Walk backwards so a lower snapshot removes the most recent usage first.
+    // The resulting allocations are nonnegative and sum to the final snapshot.
+    for (const field of Object.keys(usage)) {
+      const before = Math.min(remaining[field], previous?.[field] ?? 0);
+      usage[field] = remaining[field] - before;
+      remaining[field] = before;
+    }
+    increments.push({ timestamp: samples[i].timestamp, usage });
+  }
+  return increments;
+}
+
+function countCodexMessages(rawEvents) {
+  return rawEvents.filter(({ type, payload }) =>
+    (type === 'response_item' && payload?.type === 'message') ||
+    (type === 'event_msg' && (payload?.type === 'user_message' || payload?.type === 'agent_message'))
+  ).length;
 }
 
 /**
@@ -1965,29 +2041,24 @@ function getOpenCodeDataSources() {
   return sources;
 }
 
-function listOpenCodeProjects() {
+function listOpenCodeProjects({ stats = false } = {}) {
   const projectMap = new Map();
 
   for (const source of getOpenCodeDataSources()) {
     try {
+      const columns = new Set(source.db.prepare('PRAGMA table_info(session)').all().map(column => column.name));
+      const usageColumns = ['model', 'tokens_input', 'tokens_output', 'tokens_cache_read', 'tokens_cache_write'];
+      const optionalColumns = (stats ? usageColumns : [...usageColumns, 'tokens_reasoning', 'cost'])
+        .map(column => columns.has(column) ? `s.${column}` : `NULL AS ${column}`);
+      const extraColumns = stats
+        ? '(SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS message_count'
+        : 's.title, s.time_created';
+      const archiveFilter = columns.has('time_archived') ? 'WHERE time_archived IS NULL' : '';
       const sessions = source.db.prepare(`
-        SELECT
-          s.id as session_id,
-          s.project_id,
-          s.title,
-          s.directory,
-          s.model,
-          s.tokens_input,
-          s.tokens_output,
-          s.tokens_reasoning,
-          s.tokens_cache_read,
-          s.tokens_cache_write,
-          s.cost,
-          s.time_created,
-          s.time_updated
+        SELECT s.id AS session_id, s.directory, s.time_updated, ${optionalColumns.join(', ')}, ${extraColumns}
         FROM session s
-        WHERE s.time_archived IS NULL
-        ORDER BY s.time_updated DESC
+        ${archiveFilter}
+        ORDER BY time_updated DESC
       `).all();
 
       for (const sess of sessions) {
@@ -2023,17 +2094,24 @@ function listOpenCodeProjects() {
           try { modelInfo = JSON.parse(sess.model); } catch { /* ignore */ }
         }
 
-        projectMap.get(projectId).sessions.push({
+        const usageTotals = readOpenCodeUsage(sess);
+        const record = {
           sessionId: sess.session_id,
-          title: sess.title,
           model: modelInfo,
-          tokensInput: sess.tokens_input || 0,
-          tokensOutput: sess.tokens_output || 0,
-          tokensReasoning: sess.tokens_reasoning || 0,
-          cost: sess.cost || 0,
-          created: new Date(sess.time_created).toISOString(),
           modified: new Date(sess.time_updated).toISOString(),
-        });
+        };
+        projectMap.get(projectId).sessions.push(stats
+          ? { ...record, usageTotals, messageCount: sess.message_count, sidecarDir: source.sidecarDir }
+          : {
+              ...record,
+              title: sess.title,
+              tokensInput: usageTotals.input,
+              tokensOutput: usageTotals.output,
+              tokensReasoning: sess.tokens_reasoning || 0,
+              cost: sess.cost || 0,
+              created: new Date(sess.time_created).toISOString(),
+            });
+
       }
     } catch (err) {
       console.error(`Failed to list OpenCode projects for ${source.dbPath}:`, err.message);
@@ -2048,7 +2126,8 @@ const opencodeProjectCache = new Map();
 let opencodeProjectCacheTime = 0;
 const OPENCODE_CACHE_TTL = 30000;
 
-function getOpenCodeProjects() {
+function getOpenCodeProjects({ stats = false } = {}) {
+  if (stats) return listOpenCodeProjects({ stats });
   const now = Date.now();
   if (now - opencodeProjectCacheTime < OPENCODE_CACHE_TTL && opencodeProjectCache.size > 0) {
     return Array.from(opencodeProjectCache.values());
@@ -2100,9 +2179,17 @@ function findAgentSessionSidecarDir(source, sessionId) {
     const rec = findPiSessionRecord(sessionId);
     return rec ? rec.sess.sidecarDir : PI_SESSIONS_DIR;
   }
+  if (source === 'pidesk') {
+    const rec = findPideskSessionRecord(sessionId);
+    return rec ? rec.sess.sidecarDir : PIDESK_SESSIONS_DIR;
+  }
   if (source === 'dsh') {
     const rec = findDshSessionRecord(sessionId);
     return rec ? rec.sess.sidecarDir : DSH_SESSIONS_DIR;
+  }
+  if (source === 'workbuddy') {
+    const rec = findWorkbuddySessionRecord(sessionId);
+    return rec ? rec.sess.sidecarDir : WORKBUDDY_PROJECTS_DIR;
   }
   return null;
 }
@@ -2140,13 +2227,22 @@ function writeOpenCodeSidecarMeta(sessionId, meta, sidecarDir) {
   fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf-8');
 }
 
+function readOpenCodeUsage(session) {
+  return normalizeUsage(session.tokens_input, session.tokens_output,
+    session.tokens_cache_read, session.tokens_cache_write);
+}
+
+function openCodeModelName(model) {
+  return model ? `${model.providerID || ''}/${model.modelID || model.id || ''}` : null;
+}
+
 /**
  * Extract session metadata for an OpenCode session (for sessions-full listing).
  */
 function extractOpenCodeSessionMeta(projectId, sessionData, sidecarDir, dbPath) {
   const db = openOpenCodeDb(dbPath || getOpenCodeDbPath(HOST_DATA_ROOT));
   const sidecar = readOpenCodeSidecarMeta(sessionData.sessionId, sidecarDir);
-  const modelStr = sessionData.model ? `${sessionData.model.providerID || ''}/${sessionData.model.modelID || sessionData.model.id || ''}` : null;
+  const modelStr = openCodeModelName(sessionData.model);
 
   // Count messages from database
   let messageCount = 0;
@@ -2233,17 +2329,18 @@ function getOpenCodeSessionMessages(sessionId, dbPath, sidecarDir) {
     }
 
     const sidecar = readOpenCodeSidecarMeta(sessionId, sidecarDir);
+    const usageTotals = readOpenCodeUsage(session);
 
     return {
       sessionId: session.id,
       title: session.title,
       directory: session.directory,
       model: modelInfo,
-      tokensInput: session.tokens_input || 0,
-      tokensOutput: session.tokens_output || 0,
+      tokensInput: usageTotals.input,
+      tokensOutput: usageTotals.output,
       tokensReasoning: session.tokens_reasoning || 0,
-      tokensCacheRead: session.tokens_cache_read || 0,
-      tokensCacheWrite: session.tokens_cache_write || 0,
+      tokensCacheRead: usageTotals.cacheRead,
+      tokensCacheWrite: usageTotals.cacheWrite,
       cost: session.cost || 0,
       created: new Date(session.time_created).toISOString(),
       modified: new Date(session.time_updated).toISOString(),
@@ -2252,12 +2349,7 @@ function getOpenCodeSessionMessages(sessionId, dbPath, sidecarDir) {
       isFavorite: sidecar.isFavorite || false,
       messages: result,
       messageCount: result.length,
-      usageTotals: {
-        input: session.tokens_input || 0,
-        output: session.tokens_output || 0,
-        cacheRead: session.tokens_cache_read || 0,
-        cacheWrite: session.tokens_cache_write || 0,
-      },
+      usageTotals,
     };
   } catch (err) {
     console.error('Failed to get OpenCode session:', err.message);
@@ -3104,16 +3196,14 @@ function readOmpSessionData(filePath, sidecarDir) {
     }
 
     // Token 用量聚合（assistant usage）
-    const usageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const usageTotals = emptyUsageTotals();
     let messageCount = 0;
     for (const e of entries) {
       const m = e.message;
       if (m.role === 'user' || m.role === 'assistant') messageCount++;
       if (m.role === 'assistant' && m.usage) {
-        usageTotals.input += m.usage.input || 0;
-        usageTotals.output += m.usage.output || 0;
-        usageTotals.cacheRead += m.usage.cacheRead || 0;
-        usageTotals.cacheWrite += m.usage.cacheWrite || 0;
+        const { input, output, cacheRead, cacheWrite } = m.usage;
+        addUsage(usageTotals, normalizeUsage(input, output, cacheRead, cacheWrite));
       }
     }
 
@@ -3501,16 +3591,14 @@ function readPiSessionData(filePath, sidecarDir) {
     }
 
     // Token 用量聚合（assistant usage）
-    const usageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const usageTotals = emptyUsageTotals();
     let messageCount = 0;
     for (const e of entries) {
       const m = e.message;
       if (m.role === 'user' || m.role === 'assistant') messageCount++;
       if (m.role === 'assistant' && m.usage) {
-        usageTotals.input += m.usage.input || 0;
-        usageTotals.output += m.usage.output || 0;
-        usageTotals.cacheRead += m.usage.cacheRead || 0;
-        usageTotals.cacheWrite += m.usage.cacheWrite || 0;
+        const { input, output, cacheRead, cacheWrite } = m.usage;
+        addUsage(usageTotals, normalizeUsage(input, output, cacheRead, cacheWrite));
       }
     }
 
@@ -3654,6 +3742,424 @@ function findPiSessionRecord(sessionId) {
 
 function findPiSessionFile(sessionId) {
   const record = findPiSessionRecord(sessionId);
+  return record ? record.sess.filePath : null;
+}
+
+// ---------------------------------------------------------------------------
+// PI-Desktop (pidesk) 数据源
+// 目录布局: ~/.pi-desktop/sessions/<uuid>.jsonl（扁平目录，无 cwd 编码子目录）
+// 会话归属项目与标题来自 ~/.pi-desktop/pi.sqlite：
+//   sessions(id, title, project_id, model_id, created_at, updated_at, ...)
+//   projects(id, path, name, ...)
+// 文件结构（JSONL，schema 1）：
+//   第1行  session header: {"type":"session","createdAt":"ISO","schema":1,"sessionId":"<uuid>"}
+//   之后   {"type":"message","role":"user|assistant|tool","blocks":[...],
+//           "createdAt":"ISO","id":"<uuid>","meta":{...}}
+//   - user 行：blocks=[{type:"text",text}]，meta={status}
+//   - assistant 行：blocks=[{type:"thinking",text},{type:"text",text}]，
+//     meta={modelId,providerId,status,usage:{inputTokens,outputTokens,
+//     cacheReadTokens,cacheWriteTokens,...}}（usage 可为 null）
+//   - tool 行：blocks=[{type:"tool_call",name,callId,args,result,text,status}]，
+//     调用与结果在同一个 message 行内（不单独渲染 tool_use）
+//   - 流式中的末条消息存于同目录 <uuid>.inflight.json（顶层 {message:{...}}）
+// ---------------------------------------------------------------------------
+
+const PIDESK_DIR = path.join(os.homedir(), '.pi-desktop');
+const PIDESK_SESSIONS_DIR = path.join(PIDESK_DIR, 'sessions');
+const PIDESK_SESSION_META_DIR = path.join(PIDESK_SESSIONS_DIR, 'session-meta');
+
+function isPideskProject(pid) {
+  return pid.startsWith('pidesk:');
+}
+
+// dbPath -> readonly sqlite 句柄（与 opencodeDbCache 同款，不缓存 miss）。
+// 优先用 Node 内置 node:sqlite（>= 22.5，无原生编译依赖、接口兼容 prepare().all()），
+// 回退 better-sqlite3（可能因 NODE_MODULE_VERSION 不匹配加载失败）。
+const pideskDbCache = new Map();
+
+function getPideskDbPath(root) {
+  return path.join((root && root.homePath) || os.homedir(), '.pi-desktop', 'pi.sqlite');
+}
+
+function openPideskDb(dbPath) {
+  if (pideskDbCache.has(dbPath)) return pideskDbCache.get(dbPath);
+  let db = null;
+  if (fs.existsSync(dbPath)) {
+    try {
+      const { DatabaseSync } = require('node:sqlite');
+      db = new DatabaseSync(dbPath, { readOnly: true });
+    } catch { /* node:sqlite 不可用（Node < 22.5） */ }
+    if (!db) {
+      try {
+        const Database = require('better-sqlite3');
+        db = new Database(dbPath, { readonly: true });
+      } catch (err) {
+        console.error(`Failed to open PI-Desktop database ${dbPath}:`, err.message);
+        db = null;
+      }
+    }
+  }
+  if (db) pideskDbCache.set(dbPath, db);
+  return db;
+}
+
+/**
+ * 读取 pi.sqlite 的会话归属信息。
+ * 返回 Map: sessionId -> { projectPath, title, model, createdAt(ms), updatedAt(ms) }。
+ * 表不存在或查询失败时返回空 Map（数据源静默降级）。
+ */
+function readPideskDbInfo(root) {
+  const map = new Map();
+  const db = openPideskDb(getPideskDbPath(root));
+  if (!db) return map;
+  try {
+    const rows = db.prepare(
+      'SELECT s.id, s.title, s.model_id, s.created_at, s.updated_at, p.path AS project_path ' +
+      'FROM sessions s LEFT JOIN projects p ON s.project_id = p.id'
+    ).all();
+    for (const r of rows) {
+      map.set(r.id, {
+        projectPath: r.project_path ? normalizePath(r.project_path) : null,
+        title: r.title || null,
+        model: r.model_id || null,
+        createdAt: r.created_at || null,
+        updatedAt: r.updated_at || null,
+      });
+    }
+  } catch (err) {
+    console.error('Failed to read PI-Desktop sessions:', err.message);
+  }
+  return map;
+}
+
+/**
+ * 找 PI-Desktop 会话文件：<sessions>/*.jsonl（一层，跳过 *.inflight.json）。
+ */
+function findPideskJsonlFiles(sessionsDir) {
+  const results = [];
+  try {
+    for (const f of fs.readdirSync(sessionsDir)) {
+      if (f.endsWith('.jsonl') && !f.endsWith('.inflight.jsonl')) results.push(path.join(sessionsDir, f));
+    }
+  } catch { /* directory doesn't exist */ }
+  return results;
+}
+
+/**
+ * PI-Desktop 会话 ID：文件名即 UUID（去 .jsonl）。
+ */
+function piDeskSessionIdFromPath(filePath) {
+  return path.basename(filePath, '.jsonl');
+}
+
+/**
+ * PI-Desktop message 行 -> 内部消息格式。
+ * 与 pi 的差异：blocks 在行顶层（非 message.content）；assistant 自带 meta.modelId；
+ * usage 字段为 inputTokens/outputTokens/cacheReadTokens/cacheWriteTokens；
+ * tool 调用与结果合并在 role=tool 的 tool_call block 中。
+ */
+function piDeskMessageToInternal(entry) {
+  const ts = entry.createdAt ? new Date(entry.createdAt).toISOString() : null;
+  const blocks = Array.isArray(entry.blocks) ? entry.blocks : [];
+
+  if (entry.role === 'user') {
+    const text = stripXmlTags(blocks
+      .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+      .map(b => b.text).join('\n'));
+    if (!text) return null;
+    return { type: 'user', timestamp: ts, text };
+  }
+
+  if (entry.role === 'assistant') {
+    const out = [];
+    for (const b of blocks) {
+      if (!b) continue;
+      if (b.type === 'thinking' && b.text) {
+        out.push({ type: 'thinking', thinking: b.text });
+      } else if (b.type === 'text' && b.text) {
+        out.push({ type: 'text', text: b.text });
+      }
+      // tool_call 不单独渲染（调用与结果同在 tool 行）
+    }
+    if (out.length === 0) return null;
+    const u = entry.meta && entry.meta.usage;
+    const usage = u ? {
+      input_tokens: u.inputTokens || 0,
+      output_tokens: u.outputTokens || 0,
+      cache_creation_input_tokens: u.cacheWriteTokens || 0,
+      cache_read_input_tokens: u.cacheReadTokens || 0,
+    } : null;
+    return {
+      type: 'assistant', timestamp: ts,
+      model: (entry.meta && entry.meta.modelId) || entry._model || null,
+      usage, blocks: out,
+    };
+  }
+
+  if (entry.role === 'tool') {
+    const messages = [];
+    for (const b of blocks) {
+      if (!b || b.type !== 'tool_call') continue;
+      let text = '';
+      if (typeof b.text === 'string' && b.text) {
+        text = b.text;
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === 'object' && typeof parsed.text === 'string') text = parsed.text;
+        } catch { /* keep raw */ }
+      } else if (b.result && typeof b.result === 'object') {
+        text = JSON.stringify(b.result, null, 2).substring(0, 4000);
+      } else if (typeof b.result === 'string') {
+        text = b.result;
+      }
+      messages.push({
+        type: 'tool', timestamp: ts,
+        name: b.name || 'tool',
+        toolCallId: b.callId || null,
+        text,
+        isError: b.status === 'error',
+      });
+    }
+    if (messages.length === 0) return null;
+    return messages; // 数组：一个 tool 行可展开为多条内部消息
+  }
+
+  return null;
+}
+
+/**
+ * 读取 PI-Desktop 会话完整数据（头 + 消息 + 统计），带缓存。
+ * 附带合并同目录 <uuid>.inflight.json 的流式末条消息（若有）。
+ */
+function readPideskSessionData(filePath, sidecarDir) {
+  const sessionId = piDeskSessionIdFromPath(filePath);
+  const cacheKey = 'pidesk:' + filePath;
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return null; }
+
+  const sidecarBaseDir = sidecarDir || PIDESK_SESSIONS_DIR;
+  let sidecarMtime = 0;
+  try { sidecarMtime = fs.statSync(path.join(sidecarBaseDir, 'session-meta', sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
+
+  const cached = sessionCache.get(cacheKey);
+  if (cached && cached.mtime === stat.mtimeMs && cached.sidecarMtime === sidecarMtime) {
+    return cached.data;
+  }
+
+  try {
+    const content = fs.readFileSync(filePath, 'utf-8');
+    const entries = [];
+    let head = { sessionId: null, createdAt: null };
+    let lastTs = null;
+    let firstTs = null;
+    let firstUserText = null;
+    let lastModel = null;
+
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let obj;
+      try { obj = JSON.parse(line); } catch { continue; }
+      if (obj.type === 'session') {
+        head.sessionId = obj.sessionId || head.sessionId;
+        head.createdAt = obj.createdAt || head.createdAt;
+        continue;
+      }
+      if (obj.type === 'message' && typeof obj.role === 'string') {
+        entries.push(obj);
+        if (obj.createdAt) {
+          if (!firstTs || obj.createdAt < firstTs) firstTs = obj.createdAt;
+          if (!lastTs || obj.createdAt > lastTs) lastTs = obj.createdAt;
+        }
+        if (obj.role === 'assistant' && obj.meta && obj.meta.modelId) lastModel = obj.meta.modelId;
+        if (!firstUserText && obj.role === 'user') {
+          const t = stripXmlTags((Array.isArray(obj.blocks) ? obj.blocks : [])
+            .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+            .map(b => b.text).join('\n')).trim();
+          if (t) firstUserText = t.substring(0, 100);
+        }
+      }
+    }
+
+    // 流式中的末条消息（inflight）：附加为最后一条 entry
+    try {
+      const inflightPath = path.join(path.dirname(filePath), sessionId + '.inflight.json');
+      if (fs.existsSync(inflightPath)) {
+        const inflight = JSON.parse(fs.readFileSync(inflightPath, 'utf-8'));
+        if (inflight && inflight.message && typeof inflight.message.role === 'string') {
+          const msg = { ...inflight.message, createdAt: inflight.savedAt || null };
+          if (msg.role === 'assistant') {
+            const hasBlocks = Array.isArray(msg.blocks) && msg.blocks.some(b => b && (b.text || b.type));
+            if (hasBlocks) entries.push(msg);
+          }
+        }
+      }
+    } catch { /* ignore inflight */ }
+
+    // Token 用量聚合（assistant meta.usage）
+    const usageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    let messageCount = 0;
+    for (const e of entries) {
+      if (e.role === 'user' || e.role === 'assistant') messageCount++;
+      if (e.role === 'assistant' && e.meta && e.meta.usage) {
+        usageTotals.input += e.meta.usage.inputTokens || 0;
+        usageTotals.output += e.meta.usage.outputTokens || 0;
+        usageTotals.cacheRead += e.meta.usage.cacheReadTokens || 0;
+        usageTotals.cacheWrite += e.meta.usage.cacheWriteTokens || 0;
+      }
+    }
+
+    const data = {
+      head,
+      entries,
+      messageCount,
+      usageTotals,
+      model: lastModel,
+      created: head.createdAt || (firstTs ? new Date(firstTs).toISOString() : stat.birthtime.toISOString()),
+      modified: lastTs ? new Date(lastTs).toISOString() : stat.mtime.toISOString(),
+      firstPrompt: firstUserText || null,
+    };
+    sessionCache.set(cacheKey, { mtime: stat.mtimeMs, sidecarMtime, data });
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 提取 PI-Desktop 会话元数据。dbMeta 来自 pi.sqlite（{ title, model }）。
+ */
+function extractPideskSessionMeta(filePath, sessionId, projectPath, sidecarDir, dbMeta) {
+  const data = readPideskSessionData(filePath, sidecarDir);
+  if (!data) return null;
+  const sidecar = readSidecarMeta(sidecarDir || PIDESK_SESSIONS_DIR, sessionId);
+  const db = dbMeta || {};
+  return {
+    sessionId,
+    firstPrompt: data.firstPrompt || 'No prompt',
+    customName: sidecar.customName || null,
+    displayName: sidecar.customName || db.title || data.firstPrompt || 'Untitled',
+    messageCount: data.messageCount,
+    created: data.created,
+    modified: data.modified,
+    gitBranch: null,
+    projectPath: projectPath || null,
+    tags: sidecar.tags || [],
+    isFavorite: sidecar.isFavorite || false,
+    isDeleted: sidecar.isDeleted || false,
+    source: 'pidesk',
+    model: db.model || data.model || null,
+  };
+}
+
+/**
+ * 解析 PI-Desktop 会话为内部消息格式。
+ */
+function parsePideskSession(filePath, sidecarDir) {
+  const data = readPideskSessionData(filePath, sidecarDir);
+  if (!data) return { messages: [], customNameFromJsonl: null };
+  const rawMessages = [];
+  for (const entry of data.entries) {
+    const msg = piDeskMessageToInternal(entry);
+    if (!msg) continue;
+    if (Array.isArray(msg)) {
+      for (const m of msg) if (m) rawMessages.push(m);
+    } else {
+      rawMessages.push(msg);
+    }
+  }
+  return { messages: mergeAssistantTurns(rawMessages), customNameFromJsonl: null };
+}
+
+// pidesk 项目缓存（30 秒 TTL）
+const pideskProjectCache = new Map();
+let pideskProjectCacheTime = 0;
+
+/**
+ * 列出 PI-Desktop 项目（归属来自 pi.sqlite 的 projects.path）。
+ * 遍历 Windows host + 所有 WSL 发行版用户根目录。
+ */
+function listPideskProjects() {
+  const projectMap = new Map();
+
+  for (const root of getDataRoots()) {
+    const sessionsDir = path.join(root.homePath, '.pi-desktop', 'sessions');
+    if (!fs.existsSync(sessionsDir)) continue;
+    const dbInfo = readPideskDbInfo(root);
+
+    for (const filePath of findPideskJsonlFiles(sessionsDir)) {
+      const sessionId = piDeskSessionIdFromPath(filePath);
+      let stat;
+      try { stat = fs.statSync(filePath); } catch { continue; }
+
+      const db = dbInfo.get(sessionId) || {};
+      const rawProjectPath = db.projectPath || 'unknown';
+      const wslContext = resolveWslProjectContext(rawProjectPath, root);
+      const projectPath = projectPathForRoot(rawProjectPath, root);
+      const baseProjectId = rawProjectPath === 'unknown'
+        ? makeProjectId('pidesk', null, root.key)
+        : makeProjectId('pidesk', projectPath, root.key);
+      const projectId = wslContext
+        ? makeWslProjectId('pidesk', wslContext, root, baseProjectId.slice('pidesk:'.length))
+        : baseProjectId;
+
+      const dbModified = db.updatedAt ? new Date(db.updatedAt).toISOString() : null;
+      const modified = dbModified && (!stat || dbModified > stat.mtime.toISOString())
+        ? dbModified
+        : (stat ? stat.mtime.toISOString() : dbModified);
+
+      if (!projectMap.has(projectId)) {
+        projectMap.set(projectId, {
+          projectId,
+          projectPath,
+          linuxProjectPath: wslContext ? wslContext.linuxPath : null,
+          wslDistro: wslContext ? wslContext.distroName : null,
+          rootKey: root.key,
+          sessions: [],
+        });
+      }
+      projectMap.get(projectId).sessions.push({
+        sessionId,
+        filePath,
+        displayName: db.title || null,
+        dbTitle: db.title || null,
+        dbModel: db.model || null,
+        dbPath: getPideskDbPath(root),
+        modified,
+        model: db.model || null,
+        sidecarDir: sessionsDir,
+        wslDistro: wslContext ? wslContext.distroName : null,
+      });
+    }
+  }
+  return Array.from(projectMap.values());
+}
+
+function getPideskProjects() {
+  const now = Date.now();
+  if (now - pideskProjectCacheTime < PI_CACHE_TTL && pideskProjectCache.size > 0) {
+    return Array.from(pideskProjectCache.values());
+  }
+  const projects = listPideskProjects();
+  pideskProjectCache.clear();
+  for (const p of projects) {
+    pideskProjectCache.set(p.projectId, p);
+  }
+  pideskProjectCacheTime = now;
+  return projects;
+}
+
+function findPideskSessionRecord(sessionId) {
+  const projects = getPideskProjects();
+  for (const proj of projects) {
+    for (const sess of proj.sessions) {
+      if (sess.sessionId === sessionId) return { proj, sess };
+    }
+  }
+  return null;
+}
+
+function findPideskSessionFile(sessionId) {
+  const record = findPideskSessionRecord(sessionId);
   return record ? record.sess.filePath : null;
 }
 
@@ -3919,7 +4425,7 @@ function readDshSessionData(filePath, sidecarDir) {
     }
 
     // Token 用量聚合
-    const usageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const usageTotals = emptyUsageTotals();
     let messageCount = 0;
     for (const e of events) {
       const d = e.data || {};
@@ -3930,10 +4436,9 @@ function readDshSessionData(filePath, sidecarDir) {
       } else if (e.type === 'assistant/message') {
         messageCount++;
         if (d.usage) {
-          usageTotals.input += d.usage.inputTokens || 0;
-          usageTotals.output += d.usage.outputTokens || 0;
-          usageTotals.cacheRead += d.usage.cacheReadTokens || 0;
-          usageTotals.cacheWrite += d.usage.cacheWriteTokens || d.usage.cacheCreationTokens || 0;
+          const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cacheCreationTokens } = d.usage;
+          addUsage(usageTotals, normalizeUsage(inputTokens, outputTokens, cacheReadTokens,
+            cacheWriteTokens || cacheCreationTokens));
         }
       }
     }
@@ -4167,6 +4672,487 @@ function dshResumeCommand(sessionId, root) {
   } catch { /* no profiles */ }
   if (profiles.includes('tui')) return 'dsh --profile tui --resume ' + sessionId;
   return 'dsh --profile web';
+}
+
+
+// ---------------------------------------------------------------------------
+// WorkBuddy (CodeBuddy 系) 数据源
+// 目录布局: ~/.workbuddy/projects/<项目slug>/<sessionId>.jsonl
+//   <项目slug> 是 cwd 的有损编码（分隔符/冒号 → '-'，如 D-Documents-Dev-Repo-inkstone）
+//   同目录下另可能有 <sessionId>.acp-session.json / <sessionId>.file-rollback.ndjson /
+//   <sessionId>/tool-results/ 等旁车文件，均不纳入会话。
+// 文件结构（JSONL，每行一条记录，公共字段 timestamp(ms) / id / parentId / sessionId / cwd）：
+//   message              role=user|assistant，content blocks（input_text / output_text / image_blob_ref）
+//   reasoning            providerData.stepSeq + rawContent[{type:'reasoning_text',text}]
+//   function_call        callId / name / arguments(JSON 字符串) / providerData.stepSeq
+//   function_call_result callId / name / status / output({type:'text',text} 或 [{type:'input_text',text}])
+//   ai-title             aiTitle（LLM 生成的会话标题，最后一条生效）
+//   acp-terminal-state   stopReason / error / providerData.turnFileChanges[]
+//   session-meta / context-usage / file-history-snapshot / resend-fork-notice  系统记录，忽略
+// 同一 turn 内 message / reasoning / function_call / function_call_result 共享
+//   providerData.messageId（assistant step）或 providerData.conversationRequestId（user）。
+// ---------------------------------------------------------------------------
+
+const WORKBUDDY_CACHE_TTL = 30000;
+const workbuddyProjectCache = new Map();
+let workbuddyProjectCacheTime = 0;
+
+function isWorkbuddyProject(pid) {
+  return pid.startsWith('workbuddy:');
+}
+
+/** WorkBuddy content blocks → 纯文本（input_text / output_text / text；可选图片占位）。 */
+function workbuddyBlocksToText(blocks, opts) {
+  if (!Array.isArray(blocks)) return '';
+  const includeImages = !!(opts && opts.includeImages);
+  const parts = [];
+  for (const b of blocks) {
+    if (!b || typeof b !== 'object') continue;
+    if ((b.type === 'input_text' || b.type === 'output_text' || b.type === 'text') && typeof b.text === 'string') {
+      parts.push(b.text);
+    } else if (b.type === 'image_blob_ref' && includeImages) {
+      parts.push('[Image: ' + (b.original_filename || b.mime || 'image') + ']');
+    }
+  }
+  return parts.filter(Boolean).join('\n');
+}
+
+/** WorkBuddy 用户消息 → 文本（清理注入 XML 标签与 <user_query> 包裹；带图片时追加 [Image: 文件名] 占位）。 */
+function workbuddyUserMessageText(content) {
+  let text = workbuddyBlocksToText(content);
+  // WorkBuddy 会把真实提问包在 <user_query>...</user_query> 中，取出内文作为展示文本
+  const queryMatch = text.match(/<user_query>([\s\S]*?)<\/user_query>/);
+  if (queryMatch) {
+    // 保留 <conversation_history_summary>/<cb_summary> 等非 system-reminder 的上下文提示，仅剥掉注入的 reminder
+    const cleanedOuter = text.replace(/<system-reminder[^>]*>[\s\S]*?<\/system-reminder>/g, '').trim();
+    const outerWithoutQuery = cleanedOuter.replace(/<user_query>[\s\S]*?<\/user_query>/g, '').trim();
+    text = queryMatch[1].trim() + (outerWithoutQuery ? '\n\n' + outerWithoutQuery : '');
+  }
+  text = stripXmlTags(text);
+  // 图片本地路径提示（<image_local_path>...</image_local_path>）为宿主注入，不展示
+  text = text.replace(/<image_local_path>[\s\S]*?<\/image_local_path>/g, '').trim();
+  const images = Array.isArray(content)
+    ? content.filter(b => b && b.type === 'image_blob_ref')
+        .map(b => '[Image: ' + (b.original_filename || b.mime || 'image') + ']')
+    : [];
+  return [text, ...images].filter(Boolean).join('\n').trim();
+}
+
+/** 会话文件 → 记录数组（JSONL 逐行解析，忽略损坏行）。 */
+function readWorkbuddyJsonlLines(filePath) {
+  let content;
+  try { content = fs.readFileSync(filePath, 'utf-8'); } catch { return []; }
+  const out = [];
+  const head = { id: null, sessionId: null, cwd: null, aiTitle: null, titleHistory: [] };
+  for (const line of content.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+    if (!obj || typeof obj !== 'object') continue;
+    out.push(obj);
+    if (obj.cwd && !head.cwd) head.cwd = obj.cwd;
+    if (obj.sessionId) head.sessionId = head.sessionId || obj.sessionId;
+    if (obj.type === 'ai-title' && obj.aiTitle) {
+      head.aiTitle = obj.aiTitle;
+      head.titleHistory.push(obj.aiTitle);
+    }
+    if (obj.type === 'message' && obj.role === 'user' && !head.id) head.id = obj.id || null;
+  }
+  return { records: out, head };
+}
+
+/**
+ * WorkBuddy 记录流 → 内部消息格式（与 Claude 相同的 unified chat 消息结构）。
+ * - user/assistant message → { type, text, timestamp } / { type:'assistant', model, usage, blocks }
+ * - reasoning → 归并到同一 assistant step（providerData.messageId）的 thinking 块
+ * - function_call → 同一 step 的 tool_use 块；function_call_result → 独立 { type:'tool' } 消息
+ * 同一 step 的 reasoning / assistant message / function_call 共享 providerData.messageId，
+ * 记录写入顺序不定（reasoning 常先于 message / function_call 出现），统一按 messageId
+ * 归拢为一条 assistant turn（先建空 turn 占位，拿到 message 时再补 text/usage/status）。
+ */
+function parseWorkbuddyRecords(records) {
+  const rawMessages = [];
+  const stepKeyOf = (pd) => {
+    if (!pd || typeof pd !== 'object') return null;
+    return pd.messageId || pd.conversationRequestId || null;
+  };
+  const findAssistantForStep = (key) => {
+    if (!key) return null;
+    for (let i = rawMessages.length - 1; i >= 0; i--) {
+      const m = rawMessages[i];
+      if (m.type === 'assistant' && m._stepKey === key) return m;
+      if (m.type === 'user') break;
+    }
+    return null;
+  };
+  const ensureAssistant = (pd, ts) => {
+    const key = stepKeyOf(pd);
+    let msg = findAssistantForStep(key);
+    if (msg) {
+      if (!msg.model && pd && pd.model) msg.model = pd.model;
+      return msg;
+    }
+    msg = {
+      type: 'assistant',
+      timestamp: ts || null,
+      model: (pd && pd.model) || null,
+      usage: null,
+      blocks: [],
+      _stepKey: key,
+    };
+    rawMessages.push(msg);
+    return msg;
+  };
+
+  for (const obj of records) {
+    if (!obj || typeof obj !== 'object') continue;
+    const pd = obj.providerData || {};
+    const ts = obj.timestamp ? new Date(obj.timestamp).toISOString() : null;
+
+    if (obj.type === 'message' && obj.role === 'user') {
+      // isMeta=true 为 WorkBuddy 注入的 system-reminder / task-notification 等，不展示
+      if (pd.isMeta) continue;
+      const text = workbuddyUserMessageText(obj.content);
+      if (!text) continue;
+      rawMessages.push({ type: 'user', timestamp: ts, text });
+      continue;
+    }
+
+    if (obj.type === 'message' && obj.role === 'assistant') {
+      const key = stepKeyOf(pd) || (obj.id || null);
+      const step = Object.assign({ messageId: key, model: pd.model || null }, pd, { messageId: key });
+      const target = ensureAssistant(step, ts);
+      const text = workbuddyBlocksToText(obj.content).trim();
+      if (text) target.blocks.push({ type: 'text', text });
+      if (ts) target.timestamp = ts;
+      if (pd.model) target.model = pd.model;
+      target.status = obj.status || target.status;
+      const u = pd.usage;
+      if (u) {
+        const cachedFromDetails = Array.isArray(u.inputTokensDetails)
+          ? u.inputTokensDetails.reduce((a, x) => a + (x && x.cached_tokens || 0), 0)
+          : 0;
+        const rawUsage = pd.rawUsage || {};
+        target.usage = {
+          input_tokens: u.inputTokens || 0,
+          output_tokens: u.outputTokens || 0,
+          cache_creation_input_tokens: rawUsage.cache_creation_input_tokens || rawUsage.prompt_cache_write_tokens || 0,
+          cache_read_input_tokens: cachedFromDetails || rawUsage.cache_read_input_tokens || rawUsage.prompt_cache_hit_tokens || 0,
+        };
+      }
+      continue;
+    }
+
+    if (obj.type === 'reasoning') {
+      const raw = Array.isArray(obj.rawContent) ? obj.rawContent : [];
+      const thinking = raw
+        .filter(b => b && (b.type === 'reasoning_text' || b.type === 'text') && typeof b.text === 'string')
+        .map(b => b.text).join('\n').trim();
+      if (!thinking) continue;
+      const target = ensureAssistant(pd, ts);
+      target.blocks.push({ type: 'thinking', thinking });
+      continue;
+    }
+
+    if (obj.type === 'function_call') {
+      let input = obj.arguments;
+      if (typeof input === 'string') {
+        try { input = JSON.parse(input); } catch { /* keep raw string */ }
+      }
+      const target = ensureAssistant(pd, ts);
+      target.blocks.push({
+        type: 'tool_use',
+        name: obj.name || 'tool',
+        input: input === undefined ? null : input,
+        callId: obj.callId || null,
+      });
+      continue;
+    }
+
+    if (obj.type === 'function_call_result') {
+      const out = obj.output;
+      let text = '';
+      if (out && typeof out === 'object' && !Array.isArray(out)) {
+        if (typeof out.text === 'string') {
+          text = out.text;
+        } else if (Array.isArray(out.content)) {
+          text = workbuddyBlocksToText(out.content);
+        } else {
+          text = JSON.stringify(out, null, 2);
+        }
+      } else if (Array.isArray(out)) {
+        text = workbuddyBlocksToText(out);
+      } else if (typeof out === 'string') {
+        text = out;
+      }
+      const isError = obj.status === 'incomplete' || obj.status === 'error'
+        || /^Error[: ]/.test(text || '');
+      rawMessages.push({
+        type: 'tool', timestamp: ts,
+        name: obj.name || 'tool', toolCallId: obj.callId || null,
+        text: text || '', isError,
+      });
+      continue;
+    }
+  }
+
+  // 清理内部字段 & 丢弃空 assistant（既无文本又无块，多为被中断的 step）
+  const cleaned = rawMessages.filter(m => m.type !== 'assistant' || (m.blocks && m.blocks.length > 0));
+  for (const m of cleaned) delete m._stepKey;
+  return cleaned;
+}
+
+/**
+ * 读取 WorkBuddy 会话完整数据（记录流 + 统计），带 mtime + sidecar mtime 缓存。
+ */
+function readWorkbuddySessionData(filePath, sidecarDir) {
+  const sessionId = path.basename(filePath, '.jsonl');
+  const cacheKey = 'workbuddy:' + filePath;
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return null; }
+
+  const sidecarBaseDir = sidecarDir || WORKBUDDY_PROJECTS_DIR;
+  let sidecarMtime = 0;
+  try { sidecarMtime = fs.statSync(path.join(sidecarBaseDir, 'session-meta', sessionId + '.json')).mtimeMs; } catch { /* no sidecar */ }
+
+  const cached = sessionCache.get(cacheKey);
+  if (cached && cached.mtime === stat.mtimeMs && cached.sidecarMtime === sidecarMtime) {
+    return cached.data;
+  }
+
+  try {
+    const { records, head } = readWorkbuddyJsonlLines(filePath);
+    let currentModel = null;
+    let firstTs = null;
+    let lastTs = null;
+    let firstUserText = null;
+    let messageCount = 0;
+    const usageTotals = emptyUsageTotals();
+    let credits = 0;
+    const creditsByModel = new Map();
+
+    for (const obj of records) {
+      if (obj.timestamp) {
+        const t = obj.timestamp;
+        if (!firstTs || t < firstTs) firstTs = t;
+        if (!lastTs || t > lastTs) lastTs = t;
+      }
+      const pd = obj.providerData || {};
+      if (obj.type === 'ai-title' && obj.aiTitle) head.aiTitle = obj.aiTitle;
+      const rawUsage = pd.rawUsage;
+      if (rawUsage && rawUsage.credit !== undefined) {
+        const credit = normalizeCredits(rawUsage.credit);
+        credits = roundCredits(credits + credit);
+        const creditModel = pd.model || currentModel || 'unknown';
+        creditsByModel.set(creditModel, roundCredits((creditsByModel.get(creditModel) || 0) + credit));
+      }
+      if (obj.type === 'message' && obj.role === 'user' && !pd.isMeta) {
+        const text = workbuddyUserMessageText(obj.content);
+        if (text) {
+          messageCount++;
+          if (!firstUserText) firstUserText = text.substring(0, 100);
+        }
+      }
+      if (obj.type === 'message' && obj.role === 'assistant') {
+        if (pd.model) currentModel = pd.model;
+        if (workbuddyBlocksToText(obj.content).trim()) messageCount++;
+        const u = pd.usage;
+        if (u) {
+          usageTotals.input += u.inputTokens || 0;
+          usageTotals.output += u.outputTokens || 0;
+          const cachedTokens = Array.isArray(u.inputTokensDetails)
+            ? u.inputTokensDetails.reduce((a, x) => a + (x && x.cached_tokens || 0), 0)
+            : ((pd.rawUsage && (pd.rawUsage.cache_read_input_tokens || (pd.rawUsage.prompt_cache_hit_tokens))) || 0);
+          usageTotals.cacheRead += cachedTokens || 0;
+          const rawWrite = (pd.rawUsage && (pd.rawUsage.cache_creation_input_tokens || pd.rawUsage.prompt_cache_write_tokens)) || 0;
+          usageTotals.cacheWrite += rawWrite || 0;
+        }
+      }
+      if (obj.type === 'function_call' && pd.model && !currentModel) currentModel = pd.model;
+    }
+
+    const data = {
+      head,
+      records,
+      messageCount,
+      usageTotals,
+      credits,
+      creditsByModel: Array.from(creditsByModel.entries()),
+      model: currentModel || null,
+      title: head.aiTitle || null,
+      created: firstTs ? new Date(firstTs).toISOString() : stat.birthtime.toISOString(),
+      modified: lastTs ? new Date(lastTs).toISOString() : stat.mtime.toISOString(),
+      firstPrompt: firstUserText || null,
+    };
+    sessionCache.set(cacheKey, { mtime: stat.mtimeMs, sidecarMtime, data });
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 提取 WorkBuddy 会话元数据。
+ */
+function extractWorkbuddySessionMeta(filePath, sessionId, projectPath, sidecarDir) {
+  const data = readWorkbuddySessionData(filePath, sidecarDir);
+  if (!data) return null;
+  const sidecar = readSidecarMeta(sidecarDir || WORKBUDDY_PROJECTS_DIR, sessionId);
+  return {
+    sessionId,
+    firstPrompt: data.firstPrompt || 'No prompt',
+    customName: sidecar.customName || null,
+    displayName: sidecar.customName || data.title || data.firstPrompt || 'Untitled',
+    messageCount: data.messageCount,
+    created: data.created,
+    modified: data.modified,
+    gitBranch: null,
+    projectPath: projectPath || data.head.cwd || null,
+    tags: sidecar.tags || [],
+    isFavorite: sidecar.isFavorite || false,
+    isDeleted: sidecar.isDeleted || false,
+    source: 'workbuddy',
+    model: data.model || null,
+  };
+}
+
+/**
+ * 解析 WorkBuddy 会话为内部消息格式。
+ */
+function parseWorkbuddySession(filePath, sidecarDir) {
+  const data = readWorkbuddySessionData(filePath, sidecarDir);
+  if (!data) return { messages: [], customNameFromJsonl: null };
+  return { messages: parseWorkbuddyRecords(data.records), customNameFromJsonl: data.title || null };
+}
+
+/**
+ * 读取 WorkBuddy 会话头部信息（只读前 64KB，快速列表标题回退）。
+ */
+function readWorkbuddySessionHead(filePath) {
+  const cacheKey = 'workbuddy-head:' + filePath;
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return null; }
+  const cached = sessionCache.get(cacheKey);
+  if (cached && cached.mtime === stat.mtimeMs) return cached.data;
+
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(Math.min(65536, stat.size));
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const content = buf.toString('utf-8', 0, bytesRead);
+    const head = { cwd: null, aiTitle: null, firstUserText: null };
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let obj;
+      try { obj = JSON.parse(line); } catch { continue; }
+      if (!head.cwd && obj.cwd) head.cwd = obj.cwd;
+      if (obj.type === 'ai-title' && obj.aiTitle) head.aiTitle = obj.aiTitle;
+      if (obj.type === 'message' && obj.role === 'user' && !head.firstUserText) {
+        const pd = obj.providerData || {};
+        if (pd.isMeta) continue;
+        const t = workbuddyUserMessageText(obj.content);
+        if (t) head.firstUserText = t.substring(0, 100);
+      }
+    }
+    sessionCache.set(cacheKey, { mtime: stat.mtimeMs, data: head });
+    return head;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 列出 WorkBuddy 项目（按项目 slug 目录分组）。项目路径优先取 session 记录的 cwd，
+ * 否则回退目录名解码（slug → 路径）。遍历 Windows host + 所有 WSL 发行版用户根目录。
+ */
+function listWorkbuddyProjects() {
+  const projectMap = new Map();
+
+  for (const root of getDataRoots()) {
+    const projectsDir = path.join(root.homePath, '.workbuddy', 'projects');
+    if (!fs.existsSync(projectsDir)) continue;
+
+    for (const projDir of fs.readdirSync(projectsDir, { withFileTypes: true })) {
+      if (!projDir.isDirectory() || projDir.name.startsWith('.')) continue;
+      const projPath = path.join(projectsDir, projDir.name);
+      let files;
+      try { files = fs.readdirSync(projPath, { withFileTypes: true }); } catch { continue; }
+
+      let rawProjectPath = null;
+      const sessions = [];
+      for (const f of files) {
+        if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
+        const sessionId = f.name.slice(0, -'.jsonl'.length);
+        const filePath = path.join(projPath, f.name);
+        let stat;
+        try { stat = fs.statSync(filePath); } catch { continue; }
+        const head = readWorkbuddySessionHead(filePath);
+        if (head && head.cwd && !rawProjectPath) rawProjectPath = head.cwd;
+        sessions.push({
+          sessionId,
+          filePath,
+          displayName: (head && head.aiTitle) || null,
+          modified: stat.mtime.toISOString(),
+          model: null,
+          sidecarDir: projPath,
+          wslDistro: root.distroName || null,
+        });
+      }
+
+      if (sessions.length === 0) continue;
+      const wslContext = rawProjectPath ? resolveWslProjectContext(rawProjectPath, root) : null;
+      const projectPath = rawProjectPath ? projectPathForRoot(rawProjectPath, root) : 'unknown';
+      const baseProjectId = makeProjectId('workbuddy', rawProjectPath ? projectPath : null, `${root.key}:${projDir.name}`);
+      const projectId = wslContext
+        ? makeWslProjectId('workbuddy', wslContext, root, baseProjectId.slice('workbuddy:'.length))
+        : baseProjectId;
+
+      if (projectMap.has(projectId)) {
+        const existing = projectMap.get(projectId);
+        existing.sessions.push(...sessions);
+        continue;
+      }
+      projectMap.set(projectId, {
+        projectId,
+        projectPath,
+        linuxProjectPath: wslContext ? wslContext.linuxPath : null,
+        wslDistro: wslContext ? wslContext.distroName : null,
+        rootKey: root.key,
+        sessions,
+      });
+    }
+  }
+  return Array.from(projectMap.values());
+}
+
+function getWorkbuddyProjects() {
+  const now = Date.now();
+  if (now - workbuddyProjectCacheTime < WORKBUDDY_CACHE_TTL && workbuddyProjectCache.size > 0) {
+    return Array.from(workbuddyProjectCache.values());
+  }
+  const projects = listWorkbuddyProjects();
+  workbuddyProjectCache.clear();
+  for (const p of projects) {
+    workbuddyProjectCache.set(p.projectId, p);
+  }
+  workbuddyProjectCacheTime = now;
+  return projects;
+}
+
+function findWorkbuddySessionRecord(sessionId) {
+  const projects = getWorkbuddyProjects();
+  for (const proj of projects) {
+    for (const sess of proj.sessions) {
+      if (sess.sessionId === sessionId) return { proj, sess };
+    }
+  }
+  return null;
+}
+
+function findWorkbuddySessionFile(sessionId) {
+  const record = findWorkbuddySessionRecord(sessionId);
+  return record ? record.sess.filePath : null;
 }
 
 
@@ -4424,6 +5410,41 @@ function getMergedProjects() {
     }
   }
 
+  // pidesk 项目（按路径合并）
+  const pideskMap = new Map();
+  const pideskProjects = getPideskProjects();
+  for (const pdp of pideskProjects) {
+    const sessionCount = pdp.sessions.filter(s => {
+      const sidecar = readSidecarMeta(s.sidecarDir || PIDESK_SESSIONS_DIR, s.sessionId);
+      return !sidecar.isDeleted;
+    }).length;
+    if (sessionCount === 0) continue;
+
+    const displayPath = normalizePath(pdp.projectPath || 'unknown');
+    const label = wslProjectDisplayPath(pdp.wslDistro || null, displayPath);
+
+    if (pideskMap.has(displayPath)) {
+      pideskMap.get(displayPath).sessionCount += sessionCount;
+      pideskMap.get(displayPath).ids.push(pdp.projectId);
+    } else {
+      pideskMap.set(displayPath, {
+        id: pdp.projectId,
+        ids: [pdp.projectId],
+        name: label,
+        shortName: label,
+        sessionCount,
+        source: 'pidesk',
+        wslDistro: pdp.wslDistro || null,
+      });
+    }
+  }
+  for (const [key, proj] of pideskMap) {
+    projects.push(proj);
+    if (proj.ids.length > 1) {
+      mergedProjectIds.set(proj.id, proj.ids);
+    }
+  }
+
   // dsh 项目（按路径合并）
   const dshMap = new Map();
   const dshProjects = getDshProjects();
@@ -4453,6 +5474,41 @@ function getMergedProjects() {
     }
   }
   for (const [key, proj] of dshMap) {
+    projects.push(proj);
+    if (proj.ids.length > 1) {
+      mergedProjectIds.set(proj.id, proj.ids);
+    }
+  }
+
+  // workbuddy 项目（按路径合并）
+  const workbuddyMap = new Map();
+  const workbuddyProjects = getWorkbuddyProjects();
+  for (const wp of workbuddyProjects) {
+    const sessionCount = wp.sessions.filter(s => {
+      const meta = extractWorkbuddySessionMeta(s.filePath, s.sessionId, wp.projectPath, s.sidecarDir);
+      return meta && meta.messageCount > 0 && !meta.isDeleted;
+    }).length;
+    if (sessionCount === 0) continue;
+
+    const displayPath = normalizePath(wp.projectPath || 'unknown');
+    const label = wslProjectDisplayPath(wp.wslDistro || null, displayPath);
+
+    if (workbuddyMap.has(displayPath)) {
+      workbuddyMap.get(displayPath).sessionCount += sessionCount;
+      workbuddyMap.get(displayPath).ids.push(wp.projectId);
+    } else {
+      workbuddyMap.set(displayPath, {
+        id: wp.projectId,
+        ids: [wp.projectId],
+        name: label,
+        shortName: label,
+        sessionCount,
+        source: 'workbuddy',
+        wslDistro: wp.wslDistro || null,
+      });
+    }
+  }
+  for (const [key, proj] of workbuddyMap) {
     projects.push(proj);
     if (proj.ids.length > 1) {
       mergedProjectIds.set(proj.id, proj.ids);
@@ -4795,6 +5851,56 @@ function buildUnifiedSessions(opts) {
     }
   }
 
+  // --- pidesk ---（PI-Desktop 桌面应用无 CLI，resumeCommand 为 null）
+  if (!sourceFilter || sourceFilter === 'pidesk') {
+    const pideskProjects = getPideskProjects();
+    for (const pdp of pideskProjects) {
+      for (const sess of pdp.sessions) {
+        if (lite) {
+          const sidecar = readSidecarMeta(sess.sidecarDir || PIDESK_SESSIONS_DIR, sess.sessionId);
+          if (sidecar.isDeleted) continue;
+          const customName = sidecar.customName || null;
+          const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
+          allSessions.push({
+            sessionId: sess.sessionId,
+            title,
+            projectId: pdp.projectId,
+            projectDir: pdp.projectPath || null,
+            source: 'pidesk',
+            wslDistro: pdp.wslDistro || null,
+            createdAt: null,
+            lastActiveAt: sess.modified || null,
+            messageCount: 0,
+            tags: sidecar.tags || [],
+            isFavorite: !!sidecar.isFavorite,
+            resumeCommand: null,
+            sourcePath: sess.filePath,
+            lite: true,
+          });
+        } else {
+          const dbMeta = { title: sess.dbTitle, model: sess.dbModel };
+          const meta = extractPideskSessionMeta(sess.filePath, sess.sessionId, pdp.projectPath, sess.sidecarDir, dbMeta);
+          if (!meta || meta.isDeleted) continue;
+          allSessions.push({
+            sessionId: meta.sessionId,
+            title: meta.displayName,
+            projectId: pdp.projectId,
+            projectDir: pdp.projectPath || null,
+            source: 'pidesk',
+            wslDistro: pdp.wslDistro || null,
+            createdAt: meta.created,
+            lastActiveAt: meta.modified,
+            messageCount: meta.messageCount,
+            tags: meta.tags,
+            isFavorite: meta.isFavorite,
+            resumeCommand: null,
+            sourcePath: sess.filePath,
+          });
+        }
+      }
+    }
+  }
+
   // --- dsh ---
   if (!sourceFilter || sourceFilter === 'dsh') {
     const dshProjects = getDshProjects();
@@ -4837,6 +5943,55 @@ function buildUnifiedSessions(opts) {
             tags: meta.tags,
             isFavorite: meta.isFavorite,
             resumeCommand: dshResumeCommand(meta.sessionId),
+            sourcePath: sess.filePath,
+          });
+        }
+      }
+    }
+  }
+
+  // --- workbuddy ---（桌面应用无 CLI，resumeCommand 为 null）
+  if (!sourceFilter || sourceFilter === 'workbuddy') {
+    const workbuddyProjects = getWorkbuddyProjects();
+    for (const wp of workbuddyProjects) {
+      for (const sess of wp.sessions) {
+        if (lite) {
+          const sidecar = readSidecarMeta(sess.sidecarDir || WORKBUDDY_PROJECTS_DIR, sess.sessionId);
+          if (sidecar.isDeleted) continue;
+          const customName = sidecar.customName || null;
+          const title = customName || sess.displayName || shortSessionTitle(sess.sessionId);
+          allSessions.push({
+            sessionId: sess.sessionId,
+            title,
+            projectId: wp.projectId,
+            projectDir: wp.projectPath || null,
+            source: 'workbuddy',
+            wslDistro: wp.wslDistro || null,
+            createdAt: null,
+            lastActiveAt: sess.modified || null,
+            messageCount: 0,
+            tags: sidecar.tags || [],
+            isFavorite: !!sidecar.isFavorite,
+            resumeCommand: null,
+            sourcePath: sess.filePath,
+            lite: true,
+          });
+        } else {
+          const meta = extractWorkbuddySessionMeta(sess.filePath, sess.sessionId, wp.projectPath, sess.sidecarDir);
+          if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
+          allSessions.push({
+            sessionId: meta.sessionId,
+            title: meta.displayName,
+            projectId: wp.projectId,
+            projectDir: wp.projectPath || null,
+            source: 'workbuddy',
+            wslDistro: wp.wslDistro || null,
+            createdAt: meta.created,
+            lastActiveAt: meta.modified,
+            messageCount: meta.messageCount,
+            tags: meta.tags,
+            isFavorite: meta.isFavorite,
+            resumeCommand: null,
             sourcePath: sess.filePath,
           });
         }
@@ -4970,6 +6125,26 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
       return res.json(sessions);
     }
 
+    // Handle pidesk projects
+    if (isPideskProject(pid)) {
+      const pideskProjects = getPideskProjects();
+      const allIds = mergedProjectIds.get(pid) || [pid];
+      const sessions = [];
+      for (const pdp of pideskProjects) {
+        if (allIds.includes(pdp.projectId)) {
+          for (const sess of pdp.sessions) {
+            const dbMeta = { title: sess.dbTitle, model: sess.dbModel };
+            const meta = extractPideskSessionMeta(sess.filePath, sess.sessionId, pdp.projectPath, sess.sidecarDir, dbMeta);
+            if (meta && !meta.isDeleted) {
+              sessions.push(meta);
+            }
+          }
+        }
+      }
+      sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
+      return res.json(sessions);
+    }
+
     // Handle dsh projects
     if (isDshProject(pid)) {
       const dshProjects = getDshProjects();
@@ -4979,6 +6154,25 @@ app.get('/api/projects/:pid/sessions-full', (req, res) => {
         if (allIds.includes(dp.projectId)) {
           for (const sess of dp.sessions) {
             const meta = extractDshSessionMeta(sess.filePath, sess.sessionId, dp.projectPath, sess.sidecarDir);
+            if (meta && meta.messageCount > 0 && !meta.isDeleted) {
+              sessions.push(meta);
+            }
+          }
+        }
+      }
+      sessions.sort((a, b) => new Date(b.modified || 0) - new Date(a.modified || 0));
+      return res.json(sessions);
+    }
+
+    // Handle workbuddy projects
+    if (isWorkbuddyProject(pid)) {
+      const workbuddyProjects = getWorkbuddyProjects();
+      const allIds = mergedProjectIds.get(pid) || [pid];
+      const sessions = [];
+      for (const wp of workbuddyProjects) {
+        if (allIds.includes(wp.projectId)) {
+          for (const sess of wp.sessions) {
+            const meta = extractWorkbuddySessionMeta(sess.filePath, sess.sessionId, wp.projectPath, sess.sidecarDir);
             if (meta && meta.messageCount > 0 && !meta.isDeleted) {
               sessions.push(meta);
             }
@@ -5037,14 +6231,11 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
         source,
         sessionMeta,
         rawEvents,
-        usageTotals: usageTotalsFromCodexEvents(rawEvents),
+        usageTotals: collectCodexUsage(rawEvents).totals,
         customName: sidecar.customName || null,
         tags: sidecar.tags || [],
         isFavorite: sidecar.isFavorite || false,
-        totalMessages: rawEvents.filter(e =>
-          (e.type === 'response_item' && e.payload && e.payload.type === 'message') ||
-          (e.type === 'event_msg' && e.payload && (e.payload.type === 'user_message' || e.payload.type === 'agent_message'))
-        ).length,
+        totalMessages: countCodexMessages(rawEvents),
         page: 1,
         totalPages: 1,
       });
@@ -5164,6 +6355,37 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
       });
     }
 
+    // Handle pidesk sessions
+    if (isPideskProject(pid)) {
+      const pideskRecord = findPideskSessionRecord(sid);
+      const pideskFile = pideskRecord ? pideskRecord.sess.filePath : null;
+      if (!pideskFile || !fs.existsSync(pideskFile)) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+
+      const { messages } = parsePideskSession(pideskFile, pideskRecord.sess.sidecarDir);
+      const sidecar = readSidecarMeta(pideskRecord.sess.sidecarDir || PIDESK_SESSIONS_DIR, sid);
+      const customName = sidecar.customName || pideskRecord.sess.dbTitle || null;
+      const tags = sidecar.tags || [];
+      const isFavorite = sidecar.isFavorite || false;
+      const pideskData = readPideskSessionData(pideskFile, pideskRecord.sess.sidecarDir);
+
+      return res.json({
+        source: 'pidesk',
+        messages,
+        usageTotals: pideskData && pideskData.usageTotals ? pideskData.usageTotals : emptyUsageTotals(),
+        model: (pideskData && pideskData.model) || (pideskRecord.sess.dbModel) || null,
+        customName,
+        tags,
+        isFavorite,
+        fileChanges: [], // pidesk 不记录文件变更（Diff 视图不适用）
+        totalMessages: messages.length,
+        page: 1,
+        pageSize: messages.length,
+        totalPages: 1,
+      });
+    }
+
     // Handle dsh sessions
     if (isDshProject(pid)) {
       const dshRecord = findDshSessionRecord(sid);
@@ -5188,6 +6410,38 @@ app.get('/api/projects/:pid/sessions/:sid', (req, res) => {
         tags,
         isFavorite,
         fileChanges: [], // dsh 不记录文件变更（Diff 视图不适用）
+        totalMessages: messages.length,
+        page: 1,
+        pageSize: messages.length,
+        totalPages: 1,
+      });
+    }
+
+    // Handle workbuddy sessions
+    if (isWorkbuddyProject(pid)) {
+      const wbRecord = findWorkbuddySessionRecord(sid);
+      const wbFile = wbRecord ? wbRecord.sess.filePath : null;
+      if (!wbFile || !fs.existsSync(wbFile)) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+
+      const { messages, customNameFromJsonl } = parseWorkbuddySession(wbFile, wbRecord.sess.sidecarDir);
+      const sidecar = readSidecarMeta(wbRecord.sess.sidecarDir || WORKBUDDY_PROJECTS_DIR, sid);
+      const customName = sidecar.customName || customNameFromJsonl || null;
+      const tags = sidecar.tags || [];
+      const isFavorite = sidecar.isFavorite || false;
+      const wbData = readWorkbuddySessionData(wbFile, wbRecord.sess.sidecarDir);
+
+      return res.json({
+        source: 'workbuddy',
+        messages,
+        usageTotals: wbData && wbData.usageTotals ? wbData.usageTotals : emptyUsageTotals(),
+        credits: wbData && wbData.credits ? wbData.credits : 0,
+        model: wbData && wbData.model || null,
+        customName,
+        tags,
+        isFavorite,
+        fileChanges: [], // workbuddy 的 tool_use 记录不保存变更内容（Diff 视图不适用）
         totalMessages: messages.length,
         page: 1,
         pageSize: messages.length,
@@ -5289,13 +6543,15 @@ app.post('/api/sessions/batch-meta', (req, res) => {
       try {
         let existing;
         if (isCodexProject(pid) || isOpenCodeProject(pid) || isReasonixProject(pid) ||
-            isOmpProject(pid) || isPiProject(pid) || isDshProject(pid)) {
+            isOmpProject(pid) || isPiProject(pid) || isPideskProject(pid) || isDshProject(pid) || isWorkbuddyProject(pid)) {
           const source = isCodexProject(pid) ? 'codex'
             : isOpenCodeProject(pid) ? 'opencode'
             : isReasonixProject(pid) ? 'reasonix'
             : isOmpProject(pid) ? 'omp'
             : isPiProject(pid) ? 'pi'
-            : 'dsh';
+            : isPideskProject(pid) ? 'pidesk'
+            : isDshProject(pid) ? 'dsh'
+            : 'workbuddy';
           const sidecarDir = findAgentSessionSidecarDir(source, sid);
           existing = source === 'opencode'
             ? readOpenCodeSidecarMeta(sid, sidecarDir)
@@ -5359,14 +6615,16 @@ app.put('/api/projects/:pid/sessions/:sid/meta', (req, res) => {
     const pid = req.params.pid;
     const sid = req.params.sid;
 
-    // Handle non-Claude sessions (OpenCode / Reasonix / omp / pi / dsh / Codex)
+    // Handle non-Claude sessions (OpenCode / Reasonix / omp / pi / pidesk / dsh / workbuddy / Codex)
     if (isOpenCodeProject(pid) || isReasonixProject(pid) || isOmpProject(pid) ||
-        isPiProject(pid) || isDshProject(pid) || isCodexProject(pid)) {
+        isPiProject(pid) || isPideskProject(pid) || isDshProject(pid) || isWorkbuddyProject(pid) || isCodexProject(pid)) {
       const source = isOpenCodeProject(pid) ? 'opencode'
         : isReasonixProject(pid) ? 'reasonix'
         : isOmpProject(pid) ? 'omp'
         : isPiProject(pid) ? 'pi'
+        : isPideskProject(pid) ? 'pidesk'
         : isDshProject(pid) ? 'dsh'
+        : isWorkbuddyProject(pid) ? 'workbuddy'
         : 'codex';
 
       let found = false;
@@ -5375,7 +6633,9 @@ app.put('/api/projects/:pid/sessions/:sid/meta', (req, res) => {
       else if (source === 'reasonix') found = !!findReasonixSessionRecord(sid);
       else if (source === 'omp') found = !!findOmpSessionRecord(sid);
       else if (source === 'pi') found = !!findPiSessionRecord(sid);
+      else if (source === 'pidesk') found = !!findPideskSessionRecord(sid);
       else if (source === 'dsh') found = !!findDshSessionRecord(sid);
+      else if (source === 'workbuddy') found = !!findWorkbuddySessionRecord(sid);
       if (!found) {
         return res.status(404).json({ error: 'Session not found' });
       }
@@ -5785,6 +7045,62 @@ app.get('/api/search', (req, res) => {
       }
     }
 
+    // Search pidesk sessions
+    if (results.length < MAX_RESULTS) {
+      const pideskProjectsSearch = getPideskProjects();
+      const targetPidesk = projectFilter
+        ? pideskProjectsSearch.filter(p => p.projectId === projectFilter)
+        : pideskProjectsSearch;
+
+      outerPidesk:
+      for (const pdp of targetPidesk) {
+        for (const sess of pdp.sessions) {
+          if (results.length >= MAX_RESULTS) break outerPidesk;
+
+          const pideskSidecar = readSidecarMeta(sess.sidecarDir || PIDESK_SESSIONS_DIR, sess.sessionId);
+          if (pideskSidecar.isDeleted) continue;
+
+          let content;
+          try { content = fs.readFileSync(sess.filePath, 'utf-8'); } catch { continue; }
+
+          for (const line of content.split(/\r?\n/)) {
+            if (results.length >= MAX_RESULTS) break;
+            if (!line.trim()) continue;
+
+            let obj;
+            try { obj = JSON.parse(line); } catch { continue; }
+            if (obj.type !== 'message' || typeof obj.role !== 'string') continue;
+            if (obj.role !== 'user' && obj.role !== 'assistant') continue;
+
+            const searchText = (Array.isArray(obj.blocks) ? obj.blocks : [])
+              .filter(b => b && (b.type === 'text' || b.type === 'thinking'))
+              .map(b => b.text || '')
+              .join('\n');
+            if (!searchText) continue;
+
+            const lowerText = searchText.toLowerCase();
+            const idx = lowerText.indexOf(query);
+            if (idx !== -1) {
+              const contextStart = Math.max(0, idx - 50);
+              const contextEnd = Math.min(searchText.length, idx + query.length + 50);
+              const matchContext = (contextStart > 0 ? '...' : '') +
+                searchText.substring(contextStart, contextEnd) +
+                (contextEnd < searchText.length ? '...' : '');
+
+              results.push({
+                projectId: pdp.projectId,
+                projectName: pdp.projectPath,
+                sessionId: sess.sessionId,
+                sessionName: sess.displayName || sess.sessionId.substring(0, 8),
+                matchContext,
+                timestamp: obj.createdAt || null,
+              });
+              break; // 每个会话最多一条命中
+            }
+          }
+        }
+      }
+    }
 
     // Search dsh sessions
     if (results.length < MAX_RESULTS) {
@@ -5841,6 +7157,60 @@ app.get('/api/search', (req, res) => {
       }
     }
 
+    // Search workbuddy sessions
+    if (results.length < MAX_RESULTS) {
+      const wbProjectsSearch = getWorkbuddyProjects();
+      const targetWb = projectFilter
+        ? wbProjectsSearch.filter(p => p.projectId === projectFilter)
+        : wbProjectsSearch;
+
+      outerWb:
+      for (const wp of targetWb) {
+        for (const sess of wp.sessions) {
+          if (results.length >= MAX_RESULTS) break outerWb;
+
+          const wbSidecar = readSidecarMeta(sess.sidecarDir || WORKBUDDY_PROJECTS_DIR, sess.sessionId);
+          if (wbSidecar.isDeleted) continue;
+
+          const data = readWorkbuddySessionData(sess.filePath, sess.sidecarDir);
+          if (!data) continue;
+
+          for (const obj of data.records) {
+            if (results.length >= MAX_RESULTS) break;
+            const pd = obj.providerData || {};
+            let searchText = null;
+            if (obj.type === 'message' && obj.role === 'user') {
+              if (pd.isMeta) continue;
+              searchText = workbuddyUserMessageText(obj.content);
+            } else if (obj.type === 'message' && obj.role === 'assistant') {
+              searchText = workbuddyBlocksToText(obj.content).trim();
+            }
+            if (!searchText) continue;
+
+            const lowerText = searchText.toLowerCase();
+            const idx = lowerText.indexOf(query);
+            if (idx !== -1) {
+              const contextStart = Math.max(0, idx - 50);
+              const contextEnd = Math.min(searchText.length, idx + query.length + 50);
+              const matchContext = (contextStart > 0 ? '...' : '') +
+                searchText.substring(contextStart, contextEnd) +
+                (contextEnd < searchText.length ? '...' : '');
+
+              results.push({
+                projectId: wp.projectId,
+                projectName: wp.projectPath,
+                sessionId: sess.sessionId,
+                sessionName: wbSidecar.customName || data.title || sess.displayName || sess.sessionId.substring(0, 8),
+                matchContext,
+                timestamp: obj.timestamp ? new Date(obj.timestamp).toISOString() : null,
+              });
+              break; // 每个会话最多一条命中
+            }
+          }
+        }
+      }
+    }
+
     res.json({ results });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -5859,18 +7229,72 @@ app.get('/api/stats', (req, res) => {
       ? projectDirs.filter(p => getClaudeProjectIdForEntry(p) === projectFilter)
       : (!projectFilter ? projectDirs : []);
 
-    const totalTokens = { input: 0, output: 0, cacheCreation: 0, cacheRead: 0 };
+    const totalTokens = emptyUsageTotals();
+    let totalCredits = 0;
     let totalSessions = 0;
     let totalMessages = 0;
 
-    const dailyMap = new Map(); // date string -> { input, output }
-    const byProjectMap = new Map(); // projectId -> { projectName, input, output, source }
-    const byModelMap = new Map(); // model -> { count, output }
+    const dailyMap = new Map();
+    const byProjectMap = new Map();
+    const byModelMap = new Map();
+    const byAgent = {};
 
     // Determine the 30-day window
     const now = new Date();
     const thirtyDaysAgo = new Date(now);
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+
+    const matchingProjects = projects => projectFilter
+      ? projects.filter(project => project.projectId === projectFilter)
+      : projects;
+
+    function agentStats(source) {
+      return byAgent[source] ||= { totalSessions: 0, totalMessages: 0, ...emptyUsageTotals(), credits: 0 };
+    }
+
+    function recordCounts(source, sessions, messages) {
+      totalSessions += sessions;
+      totalMessages += messages;
+      const agent = agentStats(source);
+      agent.totalSessions += sessions;
+      agent.totalMessages += messages;
+    }
+
+    function recordUsage(source, projectUsage, usage, credits = 0) {
+      addUsage(totalTokens, usage);
+      addUsage(agentStats(source), usage);
+      addUsage(projectUsage, usage);
+      totalCredits = roundCredits(totalCredits + normalizeCredits(credits));
+      addCredits(agentStats(source), credits);
+      addCredits(projectUsage, credits);
+    }
+
+    function recordDay(timestamp, usage, credits = 0) {
+      if (!timestamp) return;
+      const day = new Date(timestamp);
+      if (!(day >= thirtyDaysAgo)) return;
+      const date = day.toISOString().slice(0, 10);
+      const entry = dailyMap.get(date) || { ...emptyUsageTotals(), credits: 0 };
+      addUsage(entry, usage);
+      addCredits(entry, credits);
+      dailyMap.set(date, entry);
+    }
+
+    function recordProject(projectId, projectName, source, usage, credits = 0) {
+      if (!hasUsage(usage) && normalizeCredits(credits) === 0) return;
+      const entry = byProjectMap.get(projectId) || { projectId, projectName, source, ...emptyUsageTotals(), credits: 0 };
+      addUsage(entry, usage);
+      addCredits(entry, credits);
+      byProjectMap.set(projectId, entry);
+    }
+
+    function recordModel(model, usage, count = 1, credits = 0) {
+      const entry = byModelMap.get(model) || { count: 0, ...emptyUsageTotals(), credits: 0 };
+      entry.count += count;
+      addUsage(entry, usage);
+      addCredits(entry, credits);
+      byModelMap.set(model, entry);
+    }
 
     for (const entry of targetDirs) {
       const dirName = entry.dirName;
@@ -5883,10 +7307,7 @@ app.get('/api/stats', (req, res) => {
         files = fs.readdirSync(dirPath).filter(f => f.endsWith('.jsonl'));
       } catch { continue; }
 
-      let projectInput = 0;
-      let projectOutput = 0;
-      let projectSessionCount = 0;
-
+      const projectUsage = emptyUsageTotals();
       for (const file of files) {
         const sessionId = file.replace('.jsonl', '');
         const sidecar = readSidecarMeta(dirPath, sessionId);
@@ -5897,166 +7318,66 @@ app.get('/api/stats', (req, res) => {
         try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
         if (checkInternalContent(content)) continue;
 
-        let sessionHasMessages = false;
-
+        let messageCount = 0;
         for (const line of content.split(/\r?\n/)) {
-          if (!line.trim()) continue;
           let obj;
           try { obj = JSON.parse(line); } catch { continue; }
+          if (!obj?.message) continue;
 
-          // Count user + assistant messages
-          if ((obj.type === 'user' && obj.message && !obj.isMeta) ||
-              (obj.type === 'assistant' && obj.message)) {
-            totalMessages++;
-            sessionHasMessages = true;
-          }
-
-          // Aggregate usage from assistant messages
-          if (obj.type === 'assistant' && obj.message && obj.message.usage) {
-            const usage = obj.message.usage;
-            const inputTok = usage.input_tokens || 0;
-            const outputTok = usage.output_tokens || 0;
-            const cachCreation = usage.cache_creation_input_tokens || 0;
-            const cachRead = usage.cache_read_input_tokens || 0;
-
-            totalTokens.input += inputTok;
-            totalTokens.output += outputTok;
-            totalTokens.cacheCreation += cachCreation;
-            totalTokens.cacheRead += cachRead;
-
-            projectInput += inputTok;
-            projectOutput += outputTok;
-
-            // Daily aggregation (last 30 days only)
-            if (obj.timestamp) {
-              const ts = new Date(obj.timestamp);
-              if (ts >= thirtyDaysAgo) {
-                const dateStr = ts.toISOString().split('T')[0];
-                const existing = dailyMap.get(dateStr) || { input: 0, output: 0 };
-                existing.input += inputTok;
-                existing.output += outputTok;
-                dailyMap.set(dateStr, existing);
-              }
-            }
-
-            // By model
-            const model = obj.message.model || 'unknown';
-            const modelEntry = byModelMap.get(model) || { count: 0, input: 0, output: 0 };
-            modelEntry.count += 1;
-            modelEntry.input += inputTok;
-            modelEntry.output += outputTok;
-            byModelMap.set(model, modelEntry);
+          if ((obj.type === 'user' && !obj.isMeta) || obj.type === 'assistant') messageCount++;
+          if (obj.type === 'assistant' && obj.message.usage) {
+            const usage = readClaudeUsage(obj.message.usage);
+            recordUsage('claude', projectUsage, usage);
+            recordDay(obj.timestamp, usage);
+            recordModel(obj.message.model || 'unknown', usage);
           }
         }
-
-        if (sessionHasMessages) {
-          projectSessionCount++;
-        }
+        if (messageCount) recordCounts('claude', 1, messageCount);
       }
-
-      totalSessions += projectSessionCount;
-
-      if (projectInput > 0 || projectOutput > 0) {
-        byProjectMap.set(dirProjectId || dirName, {
-          projectId: dirProjectId || dirName,
-          projectName,
-          input: projectInput,
-          output: projectOutput,
-          source: 'claude',
-        });
-      }
+      recordProject(dirProjectId || dirName, projectName, 'claude', projectUsage);
     }
 
     // Aggregate Codex stats
-    const codexProjects = getCodexProjects();
-    const targetCodexStats = projectFilter && !geminiProjectFilter
-      ? codexProjects.filter(p => p.projectId === projectFilter)
-      : (!projectFilter ? codexProjects : []);
+    for (const project of matchingProjects(getCodexProjects())) {
+      const projectUsage = emptyUsageTotals();
+      for (const session of project.sessions) {
+        const sidecar = readSidecarMeta(session.sidecarDir || CODEX_SESSIONS_DIR, session.sessionId);
+        if (sidecar.isDeleted) continue;
 
-    for (const cp of targetCodexStats) {
-      let projectInput = 0;
-      let projectOutput = 0;
-      let projectSessionCount = 0;
+        let parsed;
+        try { parsed = parseCodexMessages(session.filePath); } catch { continue; }
+        if (parsed.sessionMeta?.source?.subagent) continue;
 
-      for (const sess of cp.sessions) {
-        // Skip deleted Codex sessions
-        const codexStatsSidecar = readSidecarMeta(sess.sidecarDir || CODEX_SESSIONS_DIR, sess.sessionId);
-        if (codexStatsSidecar.isDeleted) continue;
+        const messageCount = countCodexMessages(parsed.rawEvents);
+        if (messageCount) recordCounts('codex', 1, messageCount);
 
-        let content;
-        try { content = fs.readFileSync(sess.filePath, 'utf-8'); } catch { continue; }
-
-        let sessionHasMessages = false;
-
-        for (const line of content.split(/\r?\n/)) {
-          if (!line.trim()) continue;
-          let obj;
-          try { obj = JSON.parse(line); } catch { continue; }
-
-          if (obj.type === 'response_item' && obj.payload) {
-            const p = obj.payload;
-            if (p.type === 'message' && (p.role === 'user' || p.role === 'assistant')) {
-              totalMessages++;
-              sessionHasMessages = true;
-            }
-          } else if (obj.type === 'event_msg' && obj.payload) {
-            const p = obj.payload;
-            if (p.type === 'user_message' || p.type === 'agent_message') {
-              totalMessages++;
-              sessionHasMessages = true;
-            }
-
-            if (p.type === 'token_count' && p.info && p.info.total_token_usage) {
-              const u = p.info.total_token_usage;
-              const inputTok = u.input_tokens || 0;
-              const outputTok = u.output_tokens || 0;
-              const cachRead = u.cached_input_tokens || 0;
-
-              totalTokens.input += inputTok;
-              totalTokens.output += outputTok;
-              totalTokens.cacheRead += cachRead;
-
-              projectInput += inputTok;
-              projectOutput += outputTok;
-
-              // Daily aggregation
-              if (obj.timestamp) {
-                const ts = new Date(obj.timestamp);
-                if (ts >= thirtyDaysAgo) {
-                  const dateStr = ts.toISOString().split('T')[0];
-                  const existing = dailyMap.get(dateStr) || { input: 0, output: 0 };
-                  existing.input += inputTok;
-                  existing.output += outputTok;
-                  dailyMap.set(dateStr, existing);
-                }
-              }
-
-              // By model
-              const model = sess.model || 'unknown';
-              const modelEntry = byModelMap.get(model) || { count: 0, input: 0, output: 0 };
-              modelEntry.count += 1;
-              modelEntry.input += inputTok;
-              modelEntry.output += outputTok;
-              byModelMap.set(model, modelEntry);
-            }
-          }
-        }
-
-        if (sessionHasMessages) {
-          projectSessionCount++;
+        const { totals, samples, cumulative } = collectCodexUsage(parsed.rawEvents);
+        if (samples.length === 0) continue;
+        recordUsage('codex', projectUsage, totals);
+        // Keep the event-based model count and attribute usage to the session model.
+        recordModel(session.model || 'unknown', totals, samples.length);
+        for (const { timestamp, usage } of cumulative ? codexUsageIncrements(samples) : samples) {
+          if (hasUsage(usage)) recordDay(timestamp, usage);
         }
       }
+      recordProject(project.projectId, project.projectPath, 'codex', projectUsage);
+    }
 
-      totalSessions += projectSessionCount;
+    // OpenCode stores authoritative usage at the session level. Attribute it
+    // to the session's latest activity and model, and only query message counts.
+    if (!projectFilter || isOpenCodeProject(projectFilter)) {
+      for (const project of matchingProjects(getOpenCodeProjects({ stats: true }))) {
+        const projectUsage = emptyUsageTotals();
+        for (const session of project.sessions) {
+          if (readOpenCodeSidecarMeta(session.sessionId, session.sidecarDir).isDeleted) continue;
 
-      if (projectInput > 0 || projectOutput > 0) {
-        byProjectMap.set(cp.projectId, {
-          projectId: cp.projectId,
-          projectName: cp.projectPath,
-          input: projectInput,
-          output: projectOutput,
-          source: 'codex',
-        });
+          const usage = session.usageTotals;
+          recordCounts('opencode', 1, session.messageCount);
+          recordUsage('opencode', projectUsage, usage);
+          recordDay(session.modified, usage);
+          recordModel(openCodeModelName(session.model) || 'unknown', usage);
+        }
+        recordProject(project.projectId, project.projectPath, 'opencode', projectUsage);
       }
     }
 
@@ -6082,68 +7403,19 @@ app.get('/api/stats', (req, res) => {
         const projectPath = resolveGeminiProjectPath(projectHash, sessionData, knownProjectPaths, geminiProjectPathMap, root);
         const messages = Array.isArray(sessionData.messages) ? sessionData.messages : [];
 
-        let projectInput = 0;
-        let projectOutput = 0;
-        let sessionHasMessages = false;
-
+        const projectUsage = emptyUsageTotals();
+        let messageCount = 0;
         for (const msg of messages) {
-          if (msg.type === 'user' || msg.type === 'gemini') {
-            totalMessages++;
-            sessionHasMessages = true;
-          }
-
-          if (msg.type === 'gemini' && msg.tokens) {
-            const tokens = msg.tokens;
-            const inputTok = tokens.input || 0;
-            const outputTok = tokens.output || 0;
-            const cacheRead = tokens.cached || 0;
-
-            totalTokens.input += inputTok;
-            totalTokens.output += outputTok;
-            totalTokens.cacheRead += cacheRead;
-
-            projectInput += inputTok;
-            projectOutput += outputTok;
-
-            if (msg.timestamp) {
-              const ts = new Date(msg.timestamp);
-              if (ts >= thirtyDaysAgo) {
-                const dateStr = ts.toISOString().split('T')[0];
-                const existing = dailyMap.get(dateStr) || { input: 0, output: 0 };
-                existing.input += inputTok;
-                existing.output += outputTok;
-                dailyMap.set(dateStr, existing);
-              }
-            }
-
-            const model = msg.model || 'unknown';
-            const modelEntry = byModelMap.get(model) || { count: 0, input: 0, output: 0 };
-            modelEntry.count += 1;
-            modelEntry.input += inputTok;
-            modelEntry.output += outputTok;
-            byModelMap.set(model, modelEntry);
+          if (msg?.type === 'user' || msg?.type === 'gemini') messageCount++;
+          if (msg?.type === 'gemini' && msg.tokens) {
+            const usage = normalizeUsage(msg.tokens.input, msg.tokens.output, msg.tokens.cached, 0);
+            recordUsage('gemini', projectUsage, usage);
+            recordDay(msg.timestamp, usage);
+            recordModel(msg.model || 'unknown', usage);
           }
         }
-
-        if (sessionHasMessages) {
-          totalSessions++;
-        }
-
-        if (projectInput > 0 || projectOutput > 0) {
-          const existingProject = byProjectMap.get(projectId);
-          if (existingProject) {
-            existingProject.input += projectInput;
-            existingProject.output += projectOutput;
-          } else {
-            byProjectMap.set(projectId, {
-              projectId,
-              projectName: projectPath,
-              input: projectInput,
-              output: projectOutput,
-              source: 'gemini',
-            });
-          }
-        }
+        if (messageCount) recordCounts('gemini', 1, messageCount);
+        recordProject(projectId, projectPath, 'gemini', projectUsage);
       }
     }
 
@@ -6159,197 +7431,44 @@ app.get('/api/stats', (req, res) => {
         if (reasonixStatsSidecar.isDeleted) continue;
         const meta = extractReasonixSessionMeta(sess.filePath, sess.sessionId, sess.sidecarDir);
         if (!meta || meta.messageCount === 0) continue;
-        totalSessions++;
-        totalMessages += meta.messageCount;
+        recordCounts('reasonix', 1, meta.messageCount);
       }
     }
 
-    // Aggregate omp stats（usage 挂在 assistant 消息的 usage 字段）
-    const ompStatsProjects = getOmpProjects();
-    const targetOmpStats = projectFilter
-      ? ompStatsProjects.filter(p => p.projectId === projectFilter)
-      : ompStatsProjects;
+    // These integrations expose whole-session usage through their detail readers.
+    for (const [source, projects, readSession, sidecarDir] of [
+      ['omp', getOmpProjects(), readOmpSessionData, OMP_SESSION_META_DIR],
+      ['pi', getPiProjects(), readPiSessionData, PI_SESSION_META_DIR],
+      ['pidesk', getPideskProjects(), readPideskSessionData, PIDESK_SESSIONS_DIR],
+      ['dsh', getDshProjects(), readDshSessionData, DSH_SESSIONS_DIR],
+      ['workbuddy', getWorkbuddyProjects(), readWorkbuddySessionData, WORKBUDDY_PROJECTS_DIR],
+    ]) {
+      for (const project of matchingProjects(projects)) {
+        const projectUsage = emptyUsageTotals();
+        let projectCredits = 0;
+        for (const session of project.sessions) {
+          const sidecar = readSidecarMeta(session.sidecarDir || sidecarDir, session.sessionId);
+          if (sidecar.isDeleted) continue;
 
-    for (const op of targetOmpStats) {
-      let projectInput = 0;
-      let projectOutput = 0;
-      let projectSessionCount = 0;
-
-      for (const sess of op.sessions) {
-        const ompStatsSidecar = readSidecarMeta(sess.sidecarDir || OMP_SESSION_META_DIR, sess.sessionId);
-        if (ompStatsSidecar.isDeleted) continue;
-
-        const data = readOmpSessionData(sess.filePath, sess.sidecarDir);
-        if (!data || data.messageCount === 0) continue;
-        projectSessionCount++;
-        totalMessages += data.messageCount;
-
-        const u = data.usageTotals;
-        totalTokens.input += u.input;
-        totalTokens.output += u.output;
-        totalTokens.cacheRead += u.cacheRead;
-        totalTokens.cacheCreation += u.cacheWrite;
-        projectInput += u.input;
-        projectOutput += u.output;
-
-        // 每日聚合（按会话最后活动时间近似归属）
-        if (data.modified) {
-          const ts = new Date(data.modified);
-          if (ts >= thirtyDaysAgo) {
-            const dateStr = ts.toISOString().split('T')[0];
-            const existing = dailyMap.get(dateStr) || { input: 0, output: 0 };
-            existing.input += u.input;
-            existing.output += u.output;
-            dailyMap.set(dateStr, existing);
+          const data = readSession(session.filePath, session.sidecarDir);
+          if (!data || data.messageCount === 0) continue;
+          const credits = data.credits || 0;
+          projectCredits = roundCredits(projectCredits + normalizeCredits(credits));
+          recordCounts(source, 1, data.messageCount);
+          recordUsage(source, projectUsage, data.usageTotals, credits);
+          recordDay(data.modified, data.usageTotals, credits);
+          recordModel(data.model || source, data.usageTotals, 1, 0);
+          for (const [model, modelCredits] of data.creditsByModel || []) {
+            recordModel(model, emptyUsageTotals(), 0, modelCredits);
           }
         }
-
-        const model = data.model || 'omp';
-        const modelEntry = byModelMap.get(model) || { count: 0, input: 0, output: 0 };
-        modelEntry.count += 1;
-        modelEntry.input += u.input;
-        modelEntry.output += u.output;
-        byModelMap.set(model, modelEntry);
-      }
-
-      totalSessions += projectSessionCount;
-
-      if (projectInput > 0 || projectOutput > 0) {
-        byProjectMap.set(op.projectId, {
-          projectId: op.projectId,
-          projectName: op.projectPath,
-          input: projectInput,
-          output: projectOutput,
-          source: 'omp',
-        });
-      }
-    }
-
-    // Aggregate pi stats（usage 挂在 assistant 消息的 usage 字段）
-    const piStatsProjects = getPiProjects();
-    const targetPiStats = projectFilter
-      ? piStatsProjects.filter(p => p.projectId === projectFilter)
-      : piStatsProjects;
-
-    for (const pp of targetPiStats) {
-      let projectInput = 0;
-      let projectOutput = 0;
-      let projectSessionCount = 0;
-
-      for (const sess of pp.sessions) {
-        const piStatsSidecar = readSidecarMeta(sess.sidecarDir || PI_SESSIONS_DIR, sess.sessionId);
-        if (piStatsSidecar.isDeleted) continue;
-
-        const data = readPiSessionData(sess.filePath, sess.sidecarDir);
-        if (!data || data.messageCount === 0) continue;
-        projectSessionCount++;
-        totalMessages += data.messageCount;
-
-        const u = data.usageTotals;
-        totalTokens.input += u.input;
-        totalTokens.output += u.output;
-        totalTokens.cacheRead += u.cacheRead;
-        totalTokens.cacheCreation += u.cacheWrite;
-        projectInput += u.input;
-        projectOutput += u.output;
-
-        // 每日聚合（按会话最后活动时间近似归属）
-        if (data.modified) {
-          const ts = new Date(data.modified);
-          if (ts >= thirtyDaysAgo) {
-            const dateStr = ts.toISOString().split('T')[0];
-            const existing = dailyMap.get(dateStr) || { input: 0, output: 0 };
-            existing.input += u.input;
-            existing.output += u.output;
-            dailyMap.set(dateStr, existing);
-          }
-        }
-
-        const model = data.model || 'pi';
-        const modelEntry = byModelMap.get(model) || { count: 0, input: 0, output: 0 };
-        modelEntry.count += 1;
-        modelEntry.input += u.input;
-        modelEntry.output += u.output;
-        byModelMap.set(model, modelEntry);
-      }
-
-      totalSessions += projectSessionCount;
-
-      if (projectInput > 0 || projectOutput > 0) {
-        byProjectMap.set(pp.projectId, {
-          projectId: pp.projectId,
-          projectName: pp.projectPath,
-          input: projectInput,
-          output: projectOutput,
-          source: 'pi',
-        });
-      }
-    }
-
-    // Aggregate dsh stats（usage 挂在 assistant/message 事件的 usage 字段）
-    const dshStatsProjects = getDshProjects();
-    const targetDshStats = projectFilter
-      ? dshStatsProjects.filter(p => p.projectId === projectFilter)
-      : dshStatsProjects;
-
-    for (const dp of targetDshStats) {
-      let projectInput = 0;
-      let projectOutput = 0;
-      let projectSessionCount = 0;
-
-      for (const sess of dp.sessions) {
-        const dshStatsSidecar = readSidecarMeta(sess.sidecarDir || DSH_SESSIONS_DIR, sess.sessionId);
-        if (dshStatsSidecar.isDeleted) continue;
-
-        const data = readDshSessionData(sess.filePath, sess.sidecarDir);
-        if (!data || data.messageCount === 0) continue;
-        projectSessionCount++;
-        totalMessages += data.messageCount;
-
-        const u = data.usageTotals;
-        totalTokens.input += u.input;
-        totalTokens.output += u.output;
-        totalTokens.cacheRead += u.cacheRead;
-        totalTokens.cacheCreation += u.cacheWrite;
-        projectInput += u.input;
-        projectOutput += u.output;
-
-        // 每日聚合（按会话最后活动时间近似归属）
-        if (data.modified) {
-          const ts = new Date(data.modified);
-          if (ts >= thirtyDaysAgo) {
-            const dateStr = ts.toISOString().split('T')[0];
-            const existing = dailyMap.get(dateStr) || { input: 0, output: 0 };
-            existing.input += u.input;
-            existing.output += u.output;
-            dailyMap.set(dateStr, existing);
-          }
-        }
-
-        const model = data.model || 'dsh';
-        const modelEntry = byModelMap.get(model) || { count: 0, input: 0, output: 0 };
-        modelEntry.count += 1;
-        modelEntry.input += u.input;
-        modelEntry.output += u.output;
-        byModelMap.set(model, modelEntry);
-      }
-
-      totalSessions += projectSessionCount;
-
-      if (projectInput > 0 || projectOutput > 0) {
-        byProjectMap.set(dp.projectId, {
-          projectId: dp.projectId,
-          projectName: dp.projectPath,
-          input: projectInput,
-          output: projectOutput,
-          source: 'dsh',
-        });
+        recordProject(project.projectId, project.projectPath, source, projectUsage, projectCredits);
       }
     }
 
     // Build daily array sorted by date
     const daily = Array.from(dailyMap.entries())
-      .map(([date, vals]) => ({ date, input: vals.input, output: vals.output }))
+      .map(([date, usage]) => ({ date, ...usage }))
       .sort((a, b) => a.date.localeCompare(b.date));
 
     // Build byProject array sorted by total descending
@@ -6358,16 +7477,19 @@ app.get('/api/stats', (req, res) => {
 
     // Build byModel array sorted by count descending
     const byModel = Array.from(byModelMap.entries())
-      .map(([model, vals]) => ({ model, count: vals.count, input: vals.input, output: vals.output }))
+      .map(([model, usage]) => ({ model, ...usage }))
+      .filter(entry => entry.count > 0 || entry.credits > 0 || hasUsage(entry))
       .sort((a, b) => b.count - a.count);
 
     res.json({
-      totalTokens,
+      totalTokens: { ...totalTokens, cacheCreation: totalTokens.cacheWrite },
+      totalCredits,
       totalSessions,
       totalMessages,
       daily,
       byProject,
       byModel,
+      byAgent,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6555,6 +7677,73 @@ app.get('/api/timeline', (req, res) => {
       }
     }
 
+    // Add pidesk sessions to the timeline
+    const pideskProjectsTimeline = getPideskProjects();
+    for (const pdp of pideskProjectsTimeline) {
+      const shortName = normalizePath(pdp.projectPath);
+
+      for (const sess of pdp.sessions) {
+        const dbMeta = { title: sess.dbTitle, model: sess.dbModel };
+        const meta = extractPideskSessionMeta(sess.filePath, sess.sessionId, pdp.projectPath, sess.sidecarDir, dbMeta);
+        if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
+
+        const dateStr = meta.created
+          ? new Date(meta.created).toISOString().split('T')[0]
+          : (meta.modified ? new Date(meta.modified).toISOString().split('T')[0] : null);
+        if (!dateStr) continue;
+
+        const sessionDate = new Date(dateStr);
+        if (sessionDate < startDate || sessionDate > endDate) continue;
+
+        if (!dayMap.has(dateStr)) {
+          dayMap.set(dateStr, { sessionCount: 0, messageCount: 0, totalTokens: 0, sessions: [] });
+        }
+        const day = dayMap.get(dateStr);
+        day.sessionCount++;
+        day.messageCount += meta.messageCount || 0;
+        day.sessions.push({
+          sessionId: sess.sessionId,
+          projectId: pdp.projectId,
+          projectName: shortName,
+          title: meta.displayName || 'Untitled',
+          messageCount: meta.messageCount || 0,
+        });
+      }
+    }
+
+    // Add workbuddy sessions to the timeline
+    const wbProjectsTimeline = getWorkbuddyProjects();
+    for (const wp of wbProjectsTimeline) {
+      const shortName = normalizePath(wp.projectPath);
+
+      for (const sess of wp.sessions) {
+        const meta = extractWorkbuddySessionMeta(sess.filePath, sess.sessionId, wp.projectPath, sess.sidecarDir);
+        if (!meta || meta.messageCount === 0 || meta.isDeleted) continue;
+
+        const dateStr = meta.created
+          ? new Date(meta.created).toISOString().split('T')[0]
+          : (meta.modified ? new Date(meta.modified).toISOString().split('T')[0] : null);
+        if (!dateStr) continue;
+
+        const sessionDate = new Date(dateStr);
+        if (sessionDate < startDate || sessionDate > endDate) continue;
+
+        if (!dayMap.has(dateStr)) {
+          dayMap.set(dateStr, { sessionCount: 0, messageCount: 0, totalTokens: 0, sessions: [] });
+        }
+        const day = dayMap.get(dateStr);
+        day.sessionCount++;
+        day.messageCount += meta.messageCount || 0;
+        day.sessions.push({
+          sessionId: sess.sessionId,
+          projectId: wp.projectId,
+          projectName: shortName,
+          title: meta.displayName || 'Untitled',
+          messageCount: meta.messageCount || 0,
+        });
+      }
+    }
+
     // Aggregate token usage per day by scanning JSONL files
     for (const { dirPath } of projectDirs) {
       let files;
@@ -6633,7 +7822,7 @@ app.get('/api/tags', (req, res) => {
       }
     }
 
-    // Reasonix / omp / pi / Codex / OpenCode / dsh 的 sidecar 标签。
+    // Reasonix / omp / pi / Codex / OpenCode / dsh / workbuddy 的 sidecar 标签。
     // 遍历全部数据根目录（Windows host + WSL 发行版用户）。
     const extraMetaDirs = [];
     for (const root of getDataRoots()) {
@@ -6641,10 +7830,21 @@ app.get('/api/tags', (req, res) => {
         getReasonixSessionMetaDir(root),
         path.join(root.homePath, '.omp', 'agent', 'sessions', 'session-meta'),
         path.join(root.homePath, '.pi', 'agent', 'sessions', 'session-meta'),
+        path.join(root.homePath, '.pi-desktop', 'sessions', 'session-meta'),
         path.join(root.homePath, '.codex', 'sessions', 'session-meta'),
         getOpenCodeSessionMetaDir(root),
         path.join(root.homePath, '.dsh', 'sessions', 'session-meta'),
       );
+    }
+    // workbuddy 的 sidecar 位于每个项目目录下（~/.workbuddy/projects/<slug>/session-meta）
+    for (const root of getDataRoots()) {
+      const wbProjectsDir = path.join(root.homePath, '.workbuddy', 'projects');
+      try {
+        for (const d of fs.readdirSync(wbProjectsDir, { withFileTypes: true })) {
+          if (!d.isDirectory() || d.name.startsWith('.')) continue;
+          extraMetaDirs.push(path.join(wbProjectsDir, d.name, 'session-meta'));
+        }
+      } catch { /* directory doesn't exist */ }
     }
     for (const metaDir of extraMetaDirs) {
       let metaFiles;
@@ -6908,6 +8108,77 @@ app.get('/api/prompts', (req, res) => {
       }
     }
 
+    // Add pidesk prompts
+    const pideskProjectsPrompts = getPideskProjects();
+    const targetPideskPrompts = projectFilter
+      ? pideskProjectsPrompts.filter(p => p.projectId === projectFilter)
+      : pideskProjectsPrompts;
+
+    for (const pdp of targetPideskPrompts) {
+      for (const sess of pdp.sessions) {
+        if (sessionFilter && sess.sessionId !== sessionFilter) continue;
+
+        let content;
+        try { content = fs.readFileSync(sess.filePath, 'utf-8'); } catch { continue; }
+
+        for (const line of content.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          let obj;
+          try { obj = JSON.parse(line); } catch { continue; }
+
+          if (obj.type === 'message' && obj.role === 'user') {
+            const text = (Array.isArray(obj.blocks) ? obj.blocks : [])
+              .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+              .map(b => b.text).join('\n').trim();
+            if (text) {
+              allPrompts.push({
+                projectId: pdp.projectId,
+                projectName: pdp.projectPath,
+                sessionId: sess.sessionId,
+                sessionName: sess.displayName || sess.sessionId.substring(0, 8),
+                text,
+                timestamp: obj.createdAt || null,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // Add workbuddy prompts
+    const wbProjectsPrompts = getWorkbuddyProjects();
+    const targetWbPrompts = projectFilter
+      ? wbProjectsPrompts.filter(p => p.projectId === projectFilter)
+      : wbProjectsPrompts;
+
+    for (const wp of targetWbPrompts) {
+      for (const sess of wp.sessions) {
+        if (sessionFilter && sess.sessionId !== sessionFilter) continue;
+
+        const sidecar = readSidecarMeta(sess.sidecarDir || WORKBUDDY_PROJECTS_DIR, sess.sessionId);
+        if (sidecar.isDeleted) continue;
+        const data = readWorkbuddySessionData(sess.filePath, sess.sidecarDir);
+        if (!data) continue;
+        const sessionName = sidecar.customName || data.title || sess.displayName || sess.sessionId.substring(0, 8);
+
+        for (const obj of data.records) {
+          if (obj.type !== 'message' || obj.role !== 'user') continue;
+          const pd = obj.providerData || {};
+          if (pd.isMeta) continue;
+          const text = workbuddyUserMessageText(obj.content);
+          if (!text) continue;
+          allPrompts.push({
+            projectId: wp.projectId,
+            projectName: wp.projectPath,
+            sessionId: sess.sessionId,
+            sessionName,
+            text,
+            timestamp: obj.timestamp ? new Date(obj.timestamp).toISOString() : null,
+          });
+        }
+      }
+    }
+
     // Sort globally by timestamp, newest first
     allPrompts.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
 
@@ -7045,6 +8316,9 @@ app.post('/api/open-terminal', (req, res) => {
       projectPath = wslDistro ? (pp.linuxProjectPath || pp.projectPath) : pp.projectPath;
       // pi 支持全局按 ID 解析（resolveSessionPath 走 SessionManager.listAll）
       command = `pi --session ${sessionId}`;
+    } else if (isPideskProject(projectId)) {
+      // PI-Desktop 桌面应用无 CLI，不支持终端恢复
+      return res.status(400).json({ error: 'PI-Desktop 桌面应用不支持命令行恢复会话' });
     } else if (isDshProject(projectId)) {
       // dsh 项目：从缓存中查找项目路径
       const dshProjects = getDshProjects();
@@ -7055,6 +8329,9 @@ app.post('/api/open-terminal', (req, res) => {
       wslDistro = dp.wslDistro || null;
       projectPath = wslDistro ? (dp.linuxProjectPath || dp.projectPath) : dp.projectPath;
       command = dshResumeCommand(sessionId, getDataRootByKey(dp.rootKey));
+    } else if (isWorkbuddyProject(projectId)) {
+      // WorkBuddy 桌面应用无 CLI，不支持终端恢复
+      return res.status(400).json({ error: 'WorkBuddy 桌面应用不支持命令行恢复会话' });
     } else {
       // Claude 项目：查找会话文件所在的目录（支持合并项目和 WSL）
       const sessionFile = findSessionFile(projectId, sessionId);
@@ -7148,9 +8425,15 @@ app.get('/api/resume-command', (req, res) => {
       command = `omp --resume ${sessionId}`;
     } else if (isPiProject(projectId)) {
       command = `pi --session ${sessionId}`;
+    } else if (isPideskProject(projectId)) {
+      // PI-Desktop 桌面应用无 CLI，返回 null（前端复制命令按钮会提示无效）
+      return res.json({ command: null, note: 'PI-Desktop 桌面应用，请在应用内打开会话' });
     } else if (isDshProject(projectId)) {
       const dp = getDshProjects().find(p => p.projectId === projectId);
       command = dshResumeCommand(sessionId, dp ? getDataRootByKey(dp.rootKey) : null);
+    } else if (isWorkbuddyProject(projectId)) {
+      // WorkBuddy 桌面应用无 CLI，返回 null（前端复制命令按钮会提示无效）
+      return res.json({ command: null, note: 'WorkBuddy 桌面应用，请在应用内打开会话' });
     } else {
       command = `claude --resume ${sessionId}`;
     }
@@ -7215,12 +8498,29 @@ app.get('/api/projects/:pid/export', async (req, res) => {
         const sidecar = readSidecarMeta(s.sidecarDir || PI_SESSIONS_DIR, s.sessionId);
         return !sidecar.isDeleted;
       }).map(s => s.sessionId);
+    } else if (isPideskProject(pid)) {
+      const pideskProjects = getPideskProjects();
+      const pdp = pideskProjects.find(p => p.projectId === pid);
+      if (!pdp) return res.status(404).json({ error: 'Project not found' });
+      sessions = pdp.sessions.filter(s => {
+        const sidecar = readSidecarMeta(s.sidecarDir || PIDESK_SESSIONS_DIR, s.sessionId);
+        return !sidecar.isDeleted;
+      }).map(s => s.sessionId);
     } else if (isDshProject(pid)) {
       const dshProjects = getDshProjects();
       const dp = dshProjects.find(p => p.projectId === pid);
       if (!dp) return res.status(404).json({ error: 'Project not found' });
       sessions = dp.sessions.filter(s => {
         const sidecar = readSidecarMeta(s.sidecarDir || DSH_SESSIONS_DIR, s.sessionId);
+        return !sidecar.isDeleted;
+      }).map(s => s.sessionId);
+    } else if (isWorkbuddyProject(pid)) {
+      const wbProjects = getWorkbuddyProjects();
+      const allIds = mergedProjectIds.get(pid) || [pid];
+      const wb = wbProjects.find(p => allIds.includes(p.projectId));
+      if (!wb) return res.status(404).json({ error: 'Project not found' });
+      sessions = wb.sessions.filter(s => {
+        const sidecar = readSidecarMeta(s.sidecarDir || WORKBUDDY_PROJECTS_DIR, s.sessionId);
         return !sidecar.isDeleted;
       }).map(s => s.sessionId);
     } else {
@@ -7268,8 +8568,12 @@ app.get('/api/projects/:pid/export', async (req, res) => {
           content = buildOmpMarkdown(sid);
         } else if (isPiProject(pid)) {
           content = buildPiMarkdown(sid);
+        } else if (isPideskProject(pid)) {
+          content = buildPideskMarkdown(sid);
         } else if (isDshProject(pid)) {
           content = buildDshMarkdown(sid);
+        } else if (isWorkbuddyProject(pid)) {
+          content = buildWorkbuddyMarkdown(sid);
         } else {
           content = buildClaudeMarkdown(pid, sid);
         }
@@ -7301,10 +8605,20 @@ app.get('/api/projects/:pid/export', async (req, res) => {
           if (filePath && fs.existsSync(filePath)) {
             content = fs.readFileSync(filePath, 'utf-8');
           }
+        } else if (isPideskProject(pid)) {
+          const filePath = findPideskSessionFile(sid);
+          if (filePath && fs.existsSync(filePath)) {
+            content = fs.readFileSync(filePath, 'utf-8');
+          }
         } else if (isDshProject(pid)) {
           const filePath = findDshSessionFile(sid);
           if (filePath && fs.existsSync(filePath)) {
             content = decodeDshSessionFile(filePath); // 解码后的明文 JSONL
+          }
+        } else if (isWorkbuddyProject(pid)) {
+          const filePath = findWorkbuddySessionFile(sid);
+          if (filePath && fs.existsSync(filePath)) {
+            content = fs.readFileSync(filePath, 'utf-8');
           }
         } else {
           const claudeSessionFile = findSessionFile(pid, sid);
@@ -7621,6 +8935,48 @@ function buildPiMarkdown(sid) {
   return lines.join('\n');
 }
 
+// 辅助函数：构建 pidesk 会话的 Markdown
+function buildPideskMarkdown(sid) {
+  const rec = findPideskSessionRecord(sid);
+  const filePath = rec ? rec.sess.filePath : null;
+  if (!filePath || !fs.existsSync(filePath)) return null;
+
+  const { messages } = parsePideskSession(filePath, rec.sess.sidecarDir);
+  const sidecar = readSidecarMeta(rec.sess.sidecarDir || PIDESK_SESSIONS_DIR, sid);
+  const title = sidecar.customName || (rec.sess.dbTitle) || sid;
+
+  const lines = [];
+  lines.push('# Session: ' + title);
+  lines.push('---');
+  lines.push('');
+
+  messages.forEach(function (msg) {
+    if (msg.type === 'user') {
+      lines.push('## User');
+      lines.push('');
+      lines.push(msg.text || '');
+      lines.push('');
+    } else if (msg.type === 'assistant') {
+      lines.push('## Assistant');
+      lines.push('');
+      (msg.blocks || []).forEach(function (block) {
+        if (block.type === 'text' && block.text) {
+          lines.push(block.text);
+          lines.push('');
+        } else if (block.type === 'thinking') {
+          lines.push('> *[Thinking]*: ' + (block.thinking || '').substring(0, 200) + '...');
+          lines.push('');
+        }
+      });
+    } else if (msg.type === 'tool') {
+      lines.push('> *[Tool: ' + (msg.name || 'tool') + ']*');
+      lines.push('');
+    }
+  });
+
+  return lines.join('\n');
+}
+
 // 辅助函数：构建 dsh 会话的 Markdown
 function buildDshMarkdown(sid) {
   const rec = findDshSessionRecord(sid);
@@ -7679,6 +9035,64 @@ function buildDshMarkdown(sid) {
   return lines.join('\n');
 }
 
+// 辅助函数：构建 workbuddy 会话的 Markdown
+function buildWorkbuddyMarkdown(sid) {
+  const rec = findWorkbuddySessionRecord(sid);
+  const filePath = rec ? rec.sess.filePath : null;
+  if (!filePath || !fs.existsSync(filePath)) return null;
+
+  const { messages, customNameFromJsonl } = parseWorkbuddySession(filePath, rec.sess.sidecarDir);
+  const sidecar = readSidecarMeta(rec.sess.sidecarDir || WORKBUDDY_PROJECTS_DIR, sid);
+  const title = sidecar.customName || customNameFromJsonl || sid;
+  const wbData = readWorkbuddySessionData(filePath, rec.sess.sidecarDir);
+
+  const lines = [];
+  lines.push('# Session: ' + title);
+  lines.push('---');
+  lines.push('');
+  if (wbData && wbData.model) {
+    lines.push('> Model: ' + wbData.model);
+    lines.push('');
+  }
+
+  messages.forEach(function (msg) {
+    if (msg.type === 'user') {
+      lines.push('## User');
+      lines.push('');
+      lines.push(msg.text || '');
+      lines.push('');
+    } else if (msg.type === 'assistant') {
+      var modelLabel = msg.model || 'WorkBuddy';
+      lines.push('## Assistant (' + modelLabel + ')');
+      lines.push('');
+
+      if (msg.blocks && msg.blocks.length > 0) {
+        msg.blocks.forEach(function (block) {
+          if (block.type === 'text') {
+            lines.push(block.text || '');
+            lines.push('');
+          } else if (block.type === 'thinking') {
+            lines.push('> *[Thinking]*: ' + (block.thinking || block.text || '').substring(0, 200) + '...');
+            lines.push('');
+          } else if (block.type === 'tool_use') {
+            lines.push('> *[Tool: ' + (block.name || 'unknown') + ']*');
+            lines.push('');
+          }
+        });
+      }
+    } else if (msg.type === 'tool') {
+      lines.push('> *[Tool Result: ' + (msg.name || 'tool') + ']*');
+      lines.push('');
+      if (msg.text) {
+        lines.push(msg.text.substring(0, 500));
+        lines.push('');
+      }
+    }
+  });
+
+  return lines.join('\n');
+}
+
 // ===========================================================================
 // Start server
 // ===========================================================================
@@ -7699,6 +9113,12 @@ app.listen(PORT, () => {
   }
   if (fs.existsSync(PI_SESSIONS_DIR)) {
     console.log(`Reading Pi data from: ${PI_SESSIONS_DIR}`);
+  }
+  if (fs.existsSync(PIDESK_SESSIONS_DIR)) {
+    console.log(`Reading PI-Desktop data from: ${PIDESK_SESSIONS_DIR}`);
+  }
+  if (fs.existsSync(WORKBUDDY_PROJECTS_DIR)) {
+    console.log(`Reading WorkBuddy data from: ${WORKBUDDY_PROJECTS_DIR}`);
   }
   // 初始化合并项目 ID 映射
   getMergedProjects();

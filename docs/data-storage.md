@@ -18,6 +18,7 @@ Inkstone 不使用数据库，直接读写文件系统，数据分为三层：
 | Reasonix | `%APPDATA%\reasonix`（Windows）/ `~/.reasonix`（macOS/Linux） | JSONL + sidecar |
 | OMP | `~/.omp/agent/sessions/{cwd编码}/{时间戳}-{uuidv7}.jsonl` | JSONL |
 | DSH | `~/.dsh/sessions/{projectKey}/{会话id}/session.jsonl.zstd` | zstd 压缩 JSONL |
+| WorkBuddy | `~/.workbuddy/projects/{项目slug}/{会话id}.jsonl` | JSONL |
 
 ### Claude Code
 
@@ -71,6 +72,7 @@ Inkstone 不使用数据库，直接读写文件系统，数据分为三层：
 - Reasonix：`//wsl.localhost/{发行版}{linuxHome}/.reasonix/`
 - OMP / Pi：`//wsl.localhost/{发行版}{linuxHome}/.{omp,pi}/agent/sessions/`
 - dsh：`//wsl.localhost/{发行版}{linuxHome}/.dsh/sessions/`
+- WorkBuddy：`//wsl.localhost/{发行版}{linuxHome}/.workbuddy/projects/`
 - Gemini（统计）：`//wsl.localhost/{发行版}{linuxHome}/.gemini/tmp/`
 
 WSL 内的 Linux `cwd` 会规范化为 `//wsl.localhost/{发行版}...` 用于展示与跨发行版去重，同时保留原始 Linux 路径供终端恢复使用；恢复会话时用 `wsl.exe -d "{distro}" --cd "{linuxCwd}" -- <agent resume command>`。
@@ -131,7 +133,7 @@ WSL 内的 Linux `cwd` 会规范化为 `//wsl.localhost/{发行版}...` 用于�
 - **失效条件**：JSONL 或对应 sidecar 文件的 `mtimeMs` 变化；`PUT /meta` 写入后主动 `delete(cacheKey)`
 - **读取流程**：`stat` 两个文件的 `mtimeMs`，与缓存一致则直接返回，不一致则重新解析 JSONL + sidecar 并更新
 - **lite 路径**：`scanProjectSessionsLite()` 只用 `stat` + sidecar 构造占位 meta（不整文件解析）；缓存命中则直接复用完整 meta，且 lite 占位结果不写入缓存，避免污染
-- **TTL 缓存**：Codex/OpenCode/Reasonix/omp/pi/dsh 项目列表均为 30 秒 TTL；WSL 数据根目录列表为 5 分钟 TTL 并持久化到 `~/.inkstone/wsl-roots.json`；Codex 会话首行只读 256KB（`readCodexSessionHead()`）
+- **TTL 缓存**：Codex/OpenCode/Reasonix/omp/pi/dsh/WorkBuddy 项目列表均为 30 秒 TTL；WSL 数据根目录列表为 5 分钟 TTL 并持久化到 `~/.inkstone/wsl-roots.json`；Codex 会话首行只读 256KB（`readCodexSessionHead()`）
 
 **注意**：统计（`/api/stats`）与搜索（`/api/search`）不走此缓存，每次请求全量扫描。
 

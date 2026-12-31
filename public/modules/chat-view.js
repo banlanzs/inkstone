@@ -144,10 +144,13 @@ window.ChatView = (function () {
     _messages = [];
 
     var currentModel = meta.model || 'codex';
+    var previousCodexUsage = null;
+    var assistantTurn = null;
+    var turnUsage = {};
 
     events.forEach(function (evt) {
-      if (evt.type === 'turn_context' && evt.payload && evt.payload.model) {
-        currentModel = evt.payload.model;
+      if (evt.type === 'turn_context') {
+        if (evt.payload && evt.payload.model) currentModel = evt.payload.model;
       }
 
       var p = evt.payload;
@@ -156,12 +159,18 @@ window.ChatView = (function () {
 
       // Modern rollout format: response_item is the canonical content stream.
       if (evt.type === 'response_item') {
-        renderCodexResponseItem(p, ts, currentModel);
+        var messageTurn = renderCodexResponseItem(p, ts, currentModel);
+        if (p.type === 'message' && p.role === 'user') assistantTurn = null;
+        if (messageTurn && p.role === 'assistant') {
+          assistantTurn = messageTurn;
+          turnUsage = {};
+        }
         return;
       }
       if (evt.type !== 'event_msg') return;
 
       if (p.type === 'user_message') {
+        assistantTurn = null;
         var text = typeof p.message === 'string' ? p.message : JSON.stringify(p.message);
         if (!text || !text.trim()) return;
         _messages.push({ type: 'user', text: text, timestamp: ts });
@@ -212,6 +221,8 @@ window.ChatView = (function () {
           }
         }
         messagesContainer.appendChild(div);
+        assistantTurn = div;
+        turnUsage = {};
 
       } else if (p.type === 'agent_reasoning') {
         var reasonText = p.text || '';
@@ -237,20 +248,26 @@ window.ChatView = (function () {
           '</div>';
         messagesContainer.appendChild(div);
 
-      } else if (p.type === 'token_count' && p.info && p.info.total_token_usage) {
-        // Attach token info to the last assistant turn as a subtle badge
-        var u = p.info.total_token_usage;
-        var lastTurn = messagesContainer.querySelector('.message-turn[data-role="assistant"]:last-of-type .turn-header');
-        if (lastTurn && !lastTurn.querySelector('.token-info')) {
-          var tokenStr = formatNumber(u.output_tokens || 0) + ' tokens';
-          if (u.reasoning_output_tokens) {
-            tokenStr += ' (' + formatNumber(u.reasoning_output_tokens) + ' reasoning)';
-          }
-          var badge = document.createElement('span');
+      } else if (p.type === 'token_count' && p.info) {
+        var snapshot = readCodexTokenSample(p.info.total_token_usage);
+        var delta = snapshot && previousCodexUsage ? codexUsageDelta(snapshot, previousCodexUsage) : null;
+        if (snapshot) previousCodexUsage = snapshot;
+        var usage = readCodexTokenSample(p.info.last_token_usage) || delta;
+        if (!assistantTurn || !usage || (delta && !Object.values(delta).some(Boolean))) return;
+
+        Object.keys(usage).forEach(function (field) {
+          turnUsage[field] = (turnUsage[field] || 0) + usage[field];
+        });
+        var tokenStr = formatUsageBadge(turnUsage);
+        if (!tokenStr) return;
+        var header = assistantTurn.querySelector('.turn-header');
+        var badge = header.querySelector('.token-info');
+        if (!badge) {
+          badge = document.createElement('span');
           badge.className = 'token-info';
-          badge.textContent = tokenStr;
-          lastTurn.appendChild(badge);
+          header.appendChild(badge);
         }
+        badge.textContent = tokenStr;
       }
     });
 
@@ -301,6 +318,7 @@ window.ChatView = (function () {
         }
       }
       messagesContainer.appendChild(div);
+      return div;
 
     } else if (p.type === 'reasoning') {
       // summary holds a short preview; full text may be encrypted_content.
@@ -458,11 +476,10 @@ window.ChatView = (function () {
 
       // Add token info for assistant messages
       if (!isUser && msg.tokens) {
-        var tokenStr = formatNumber(msg.tokens.output || 0) + ' tokens';
-        if (msg.tokens.reasoning) {
-          tokenStr += ' (' + formatNumber(msg.tokens.reasoning) + ' reasoning)';
+        var tokenStr = formatUsageBadge(msg.tokens);
+        if (tokenStr) {
+          headerHtml += '<span class="token-info">' + escapeHtml(tokenStr) + '</span>';
         }
-        headerHtml += '<span class="token-info">' + escapeHtml(tokenStr) + '</span>';
       }
 
       if (textForCopy && textForCopy.trim()) {
@@ -761,8 +778,7 @@ window.ChatView = (function () {
 
     var modelName = msg.model || 'Claude';
     var timeStr = msg.timestamp ? formatTime(msg.timestamp) : '';
-    var totalOutputTokens = (msg.usage && msg.usage.output_tokens) ? msg.usage.output_tokens : 0;
-    var tokenStr = totalOutputTokens ? formatNumber(totalOutputTokens) + ' tokens' : '';
+    var tokenStr = formatUsageBadge(msg.usage);
 
     // Collect plain text for copy + collapse (text blocks only)
     var plainTextParts = [];
@@ -1189,6 +1205,60 @@ window.ChatView = (function () {
   // -----------------------------------------------------------------------
   // Utility wrappers (delegate to App helpers when available)
   // -----------------------------------------------------------------------
+
+  function usageNumber(usage, keys) {
+    if (!usage) return 0;
+    for (var i = 0; i < keys.length; i++) {
+      if (usage[keys[i]] !== undefined && usage[keys[i]] !== null) {
+        var value = Number(usage[keys[i]]);
+        if (isFinite(value) && value >= 0) return value;
+      }
+    }
+    return 0;
+  }
+
+  function formatUsageBadge(usage) {
+    if (!usage) return '';
+    var input = usageNumber(usage, ['input_tokens', 'inputTokens', 'input']);
+    var output = usageNumber(usage, ['output_tokens', 'outputTokens', 'output']);
+    var reasoning = usageNumber(usage, ['reasoning_output_tokens', 'tokens_reasoning', 'reasoning']);
+    var cacheRead = usageNumber(usage, ['cache_read_input_tokens', 'cached_input_tokens', 'cacheRead', 'cacheReadTokens', 'cache_read']) ||
+      usageNumber(usage.cache, ['read']);
+    var cacheWrite = usageNumber(usage, ['cache_creation_input_tokens', 'cache_write_input_tokens', 'cacheWrite', 'cacheWriteTokens', 'cache_write', 'cacheCreation']) ||
+      usageNumber(usage.cache, ['write']);
+    var parts = [];
+
+    if (output > 0) parts.push(formatNumber(output) + ' tokens');
+    else if (input > 0) parts.push(formatNumber(input) + ' input');
+    if (reasoning > 0) parts.push(formatNumber(reasoning) + ' reasoning');
+    if (cacheRead > 0) parts.push('cache read ' + formatNumber(cacheRead));
+    if (cacheWrite > 0) parts.push('cache write ' + formatNumber(cacheWrite));
+    return parts.join(' | ');
+  }
+
+  function readCodexTokenSample(usage) {
+    if (!usage || typeof usage !== 'object') return null;
+    var fields = {
+      input: usage.input_tokens,
+      output: usage.output_tokens,
+      reasoning: usage.reasoning_output_tokens,
+      cacheRead: usage.cached_input_tokens ?? usage.cache_read_input_tokens,
+      cacheWrite: usage.cache_creation_input_tokens ?? usage.cache_write_input_tokens ?? usage.cache_write_tokens,
+    };
+    var valid = Object.entries(fields).filter(function (entry) {
+      return entry[1] != null && entry[1] !== '' && Number.isFinite(Number(entry[1])) && Number(entry[1]) >= 0;
+    });
+    if (!valid.length) return null;
+    return Object.fromEntries(valid.map(function (entry) { return [entry[0], Number(entry[1])]; }));
+  }
+
+  function codexUsageDelta(current, previous) {
+    var delta = {};
+    Object.keys(current).forEach(function (field) {
+      delta[field] = Math.max(0, current[field] - (previous[field] || 0));
+    });
+    return delta;
+  }
 
   function escapeHtml(str) {
     if (window.App && typeof window.App.escapeHtml === 'function') {

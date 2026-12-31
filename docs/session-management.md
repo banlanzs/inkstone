@@ -15,6 +15,8 @@ Inkstone 支持对会话进行**重命名、收藏/置顶、打标签、软删�
 | OpenCode | `~/.local/share/opencode/storage/session-meta/{sid}.json` |
 | Reasonix | `<Reasonix home>/session-meta/{sid}.json` |
 | OMP | `~/.omp/agent/sessions/session-meta/{sid}.json` |
+| DSH | `~/.dsh/sessions/session-meta/{sid}.json` |
+| WorkBuddy | `~/.workbuddy/projects/{项目slug}/session-meta/{sid}.json` |
 
 **字段结构：**
 

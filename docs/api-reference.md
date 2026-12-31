@@ -4,7 +4,7 @@
 
 Inkstone 后端在 `server.js` 中提供 14 个 RESTful API 端点。除导出接口外均返回 JSON，错误统一为 `{ error: string }`（HTTP 400/404/500）。
 
-- 数据源 `source` 取值：`claude` / `codex` / `opencode` / `reasonix` / `omp` / `pi` / `dsh`
+- 数据源 `source` 取值：`claude` / `codex` / `opencode` / `reasonix` / `omp` / `pi` / `pidesk` / `dsh` / `workbuddy`
 - 相关文档：[数据存储](data-storage.md) · [浏览与导航](browse-and-navigate.md) · [会话管理](session-management.md) · [搜索](search.md) · [统计](stats.md) · [时间线](timeline.md) · [Prompt 库](prompts.md)
 
 ## 端点总览
@@ -18,7 +18,7 @@ Inkstone 后端在 `server.js` 中提供 14 个 RESTful API 端点。除导出�
 | 5 | PUT | `/api/projects/:pid/sessions/:sid/meta` | 更新会话元数据 |
 | 6 | POST | `/api/sessions/batch-meta` | 批量更新元数据（软删除等） |
 | 7 | GET | `/api/search` | 全局全文搜索 |
-| 8 | GET | `/api/stats` | Token 用量统计 |
+| 8 | GET | `/api/stats` | Token 与 WorkBuddy 积分用量统计 |
 | 9 | GET | `/api/tags` | 全部标签（去重） |
 | 10 | GET | `/api/timeline` | 时间线热力图数据 |
 | 11 | GET | `/api/prompts` | 用户 Prompt 列表（分页） |
@@ -30,7 +30,7 @@ Inkstone 后端在 `server.js` 中提供 14 个 RESTful API 端点。除导出�
 
 ## 1. GET /api/projects
 
-获取所有含会话的项目列表（七数据源聚合）。
+获取所有含会话的项目列表（八数据源聚合）。
 
 **请求**：无参数。
 
@@ -52,7 +52,7 @@ Inkstone 后端在 `server.js` 中提供 14 个 RESTful API 端点。除导出�
 
 ## 2. GET /api/sessions
 
-统一会话列表，聚合全部数据源（含 WSL 中各发行版的 Claude/Codex/OpenCode/Reasonix/OMP/Pi/dsh 会话），供双栏布局左栏。
+统一会话列表，聚合全部数据源（含 WSL 中各发行版的 Claude/Codex/OpenCode/Reasonix/OMP/Pi/PI-Desktop/dsh/WorkBuddy 会话），供双栏布局左栏。
 
 **请求**：
 
@@ -131,6 +131,8 @@ Inkstone 后端在 `server.js` 中提供 14 个 RESTful API 端点。除导出�
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `messages` | array | 消息数组（见下） |
+| `usageTotals` | object | 整会话的 `{ input, output, cacheRead, cacheWrite }`，独立于消息分页 |
+| `credits` | number | WorkBuddy 整会话积分消耗，最多两位小数；其他数据源为 0 或省略 |
 | `fileChanges` | array | 全部消息中 Edit/Write 操作按文件分组；Codex / OpenCode / Reasonix / omp 为空数组 |
 | `customName` / `tags` / `isFavorite` | — | 元数据（sidecar） |
 | `totalMessages` / `page` / `pageSize` / `totalPages` | — | 分页信息 |
@@ -209,7 +211,7 @@ Inkstone 后端在 `server.js` 中提供 14 个 RESTful API 端点。除导出�
 
 ## 8. GET /api/stats
 
-Token 用量统计。
+Token 与 WorkBuddy 积分用量统计。
 
 **请求**：`project`（Query，可选，限定项目）。
 
@@ -217,13 +219,17 @@ Token 用量统计。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `totalTokens` | object | input / output / cacheCreation / cacheRead 汇总 |
-| `totalSessions` / `totalMessages` | number | 有消息会话数 / 用户 + 助手消息总数 |
-| `daily` | array | 近 30 天每日用量 `{ date, input, output }`，日期升序 |
-| `byProject` | array | 按项目汇总，总量降序 |
-| `byModel` | array | 按模型汇总消息数与输出 Token，消息数降序 |
+| `totalTokens` | object | input / output / cacheRead / cacheWrite 汇总；`cacheCreation` 保留为 `cacheWrite` 的兼容别名 |
+| `totalCredits` | number | WorkBuddy 实际积分消耗汇总，四舍五入到两位小数 |
+| `totalSessions` / `totalMessages` | number | 会话和消息总数，计数规则依来源而定。OpenCode 会话数含消息数为 0 的可见会话，消息数取 SQLite `message` 行数 |
+| `daily` | array | 近 30 天每日用量 `{ date, input, output, cacheRead, cacheWrite, credits }`，日期升序 |
+| `byProject` | array | `{ projectId, projectName, source, input, output, cacheRead, cacheWrite, credits }`，按输入与输出之和降序 |
+| `byModel` | array | `{ model, count, input, output, cacheRead, cacheWrite, credits }`，按 `count` 降序。Codex 的 `count` 取有效用量事件数，OpenCode 取会话数 |
+| `byAgent` | object | 以 `source` 为键，值为 `{ totalSessions, totalMessages, input, output, cacheRead, cacheWrite, credits }` |
 
-**实现**：Token 取自 assistant 消息 `usage` 字段；不使用缓存，每次全量重扫所有 JSONL 文件。
+**实现**：各来源使用与会话详情相同的 `input` / `output` / `cacheRead` / `cacheWrite` 映射。Codex 整会话采用最后一条有效累计快照，纯旧格式回退到 `last_token_usage`，混合格式优先累计快照；OpenCode 使用 SQLite `session` 的整会话累计列并单独统计 `message` 数量。WorkBuddy 扫描全部 JSONL 记录并累加 `providerData.rawUsage.credit`，按记录中的实际模型生成 `byModel.credits`；仅有 `original_credit` 时不计积分。接口不使用统计缓存，每次请求扫描可用来源。
+
+前端项目下拉使用 `GET /api/projects` 的 `id` 和合并项目的 `ids`，并补入会话列表或统计结果中的项目 ID。统计中的可跳转项目通过 `projectId` 和 `source` 筛选左侧会话列表。旧响应缺少 `cacheWrite` 时，前端以 `cacheCreation` 作为兼容回退。
 
 ---
 

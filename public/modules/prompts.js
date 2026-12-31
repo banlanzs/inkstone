@@ -242,7 +242,7 @@ window.Prompts = (function () {
     if (sessionSpan) {
       (function (pid, sid) {
         sessionSpan.addEventListener('click', function () {
-          var source = pid && pid.startsWith('codex:') ? 'codex' : pid && pid.startsWith('opencode:') ? 'opencode' : pid && pid.startsWith('dsh:') ? 'dsh' : 'claude';
+          var source = pid && pid.startsWith('codex:') ? 'codex' : pid && pid.startsWith('opencode:') ? 'opencode' : pid && pid.startsWith('dsh:') ? 'dsh' : pid && pid.startsWith('pidesk:') ? 'pidesk' : pid && pid.startsWith('workbuddy:') ? 'workbuddy' : 'claude';
           window.location.hash = '#/session/' + encodeURIComponent(source) + '/' + encodeURIComponent(pid) + '/' + encodeURIComponent(sid);
         });
       })(prompt.projectId, prompt.sessionId);

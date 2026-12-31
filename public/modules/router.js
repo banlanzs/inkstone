@@ -170,6 +170,7 @@ window.Router = (function () {
    * @param {string} route - e.g. "#/session/claude/projId/sessId"
    */
   function navigate(route) {
+    if (window.location.hash === route) return;
     _navigating = true;
     window.location.hash = route;
   }

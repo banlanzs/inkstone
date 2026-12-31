@@ -2,7 +2,7 @@
 
 ## 项目简介
 
-Inkstone（砚录）——本地 Web 应用，浏览、搜索与管理 AI 编程助手（Claude Code / Codex / OpenCode / Reasonix / OMP / Pi / DeepSeek Harness）的对话历史。直接读取本地 JSONL 会话文件（OpenCode 为 SQLite、DSH 为 zstd 压缩 JSONL），零数据库、零配置。
+Inkstone（砚录）——本地 Web 应用，浏览、搜索与管理 AI 编程助手（Claude Code / Codex / OpenCode / Reasonix / OMP / Pi / DeepSeek Harness / WorkBuddy）的对话历史。直接读取本地 JSONL 会话文件（OpenCode 为 SQLite、DSH 为 zstd 压缩 JSONL），零数据库、零配置。
 
 ## 快速开始
 
@@ -47,6 +47,7 @@ node server.js
 - [Oh My PI 集成](omp-integration.md) — title slot + header + entry 流解析、usage 聚合
 - [Pi 集成](pi-integration.md) — session_info 命名、model_change(modelId)、线性分支展示、usage 聚合
 - [DeepSeek Harness 集成](dsh-integration.md) — zstd 会话解码、事件流解析、系统注入过滤、usage 聚合
+- [WorkBuddy 集成](workbuddy-integration.md) — JSONL 记录流解析、step 归并、`<user_query>` 清理、usage 聚合
 
 ### 界面定制
 
@@ -73,7 +74,7 @@ node server.js
 
 ```
 inkstone/
-  server.js                       # 后端：Express + 全部 API + 七数据源解析
+  server.js                       # 后端：Express + 全部 API + 全数据源解析
   bin/cli.js                      # CLI 入口
   public/
     index.html · style.css · app.js
@@ -97,7 +98,7 @@ README.md（本文件 - 根入口）
   ├── session-management.md → data-storage（sidecar 存储）
   ├── stats.md / timeline.md / prompts.md → api-reference
   │
-  └── 数据源集成（codex / opencode / reasonix / omp / pi）
+  └── 数据源集成（codex / opencode / reasonix / omp / pi / workbuddy）
         → architecture / data-storage / api-reference（source 字段）
         ↔ browse-and-navigate（项目列表标识）· stats（用量统计）
 ```
