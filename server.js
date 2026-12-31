@@ -4803,6 +4803,13 @@ function parseWorkbuddyRecords(records) {
     rawMessages.push(msg);
     return msg;
   };
+  const addStepCredits = (target, rawUsage) => {
+    if (!target || !rawUsage || rawUsage.credit === undefined) return;
+    const credits = normalizeCredits(rawUsage.credit);
+    if (credits <= 0) return;
+    if (!target.usage) target.usage = {};
+    target.usage.credits = roundCredits((target.usage.credits || 0) + credits);
+  };
 
   for (const obj of records) {
     if (!obj || typeof obj !== 'object') continue;
@@ -4833,13 +4840,14 @@ function parseWorkbuddyRecords(records) {
           ? u.inputTokensDetails.reduce((a, x) => a + (x && x.cached_tokens || 0), 0)
           : 0;
         const rawUsage = pd.rawUsage || {};
-        target.usage = {
+        target.usage = Object.assign(target.usage || {}, {
           input_tokens: u.inputTokens || 0,
           output_tokens: u.outputTokens || 0,
           cache_creation_input_tokens: rawUsage.cache_creation_input_tokens || rawUsage.prompt_cache_write_tokens || 0,
           cache_read_input_tokens: cachedFromDetails || rawUsage.cache_read_input_tokens || rawUsage.prompt_cache_hit_tokens || 0,
-        };
+        });
       }
+      addStepCredits(target, pd.rawUsage);
       continue;
     }
 
@@ -4851,6 +4859,7 @@ function parseWorkbuddyRecords(records) {
       if (!thinking) continue;
       const target = ensureAssistant(pd, ts);
       target.blocks.push({ type: 'thinking', thinking });
+      addStepCredits(target, pd.rawUsage);
       continue;
     }
 
@@ -4866,6 +4875,7 @@ function parseWorkbuddyRecords(records) {
         input: input === undefined ? null : input,
         callId: obj.callId || null,
       });
+      addStepCredits(target, pd.rawUsage);
       continue;
     }
 

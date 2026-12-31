@@ -1222,6 +1222,7 @@ window.ChatView = (function () {
     var input = usageNumber(usage, ['input_tokens', 'inputTokens', 'input']);
     var output = usageNumber(usage, ['output_tokens', 'outputTokens', 'output']);
     var reasoning = usageNumber(usage, ['reasoning_output_tokens', 'tokens_reasoning', 'reasoning']);
+    var credits = usageNumber(usage, ['credits', 'credit']);
     var cacheRead = usageNumber(usage, ['cache_read_input_tokens', 'cached_input_tokens', 'cacheRead', 'cacheReadTokens', 'cache_read']) ||
       usageNumber(usage.cache, ['read']);
     var cacheWrite = usageNumber(usage, ['cache_creation_input_tokens', 'cache_write_input_tokens', 'cacheWrite', 'cacheWriteTokens', 'cache_write', 'cacheCreation']) ||
@@ -1233,7 +1234,12 @@ window.ChatView = (function () {
     if (reasoning > 0) parts.push(formatNumber(reasoning) + ' reasoning');
     if (cacheRead > 0) parts.push('cache read ' + formatNumber(cacheRead));
     if (cacheWrite > 0) parts.push('cache write ' + formatNumber(cacheWrite));
+    if (credits > 0) parts.push('credits ' + formatCreditNumber(credits));
     return parts.join(' | ');
+  }
+
+  function formatCreditNumber(n) {
+    return Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
   }
 
   function readCodexTokenSample(usage) {

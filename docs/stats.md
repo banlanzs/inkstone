@@ -43,7 +43,7 @@ Canvas 2D 自绘，展示近 30 天每日 **output tokens**（蓝色 `#58a6ff`�
 - **按模型**提供甜甜圈图及悬停图例。`Tokens` 使用输入与输出之和，`Cost ($)` 依据前端内置定价表估算。
 - **按 Agent**展示每个数据源的会话数、消息数和四类 Token；存在积分时增加 Credits 列。Reasonix 的 Token 显示为 0。
 
-会话详情顶部显示整会话的 `usageTotals`，WorkBuddy 会话有积分时同时显示 `credits`。消息徽标显示当轮可用的用量，包括缓存读写。Codex 优先显示事件的 `last_token_usage`，也可以从相邻累计快照计算新增用量。缓存和推理用量可能已计入输入或输出，具体取决于来源。
+会话详情顶部显示整会话的 `usageTotals`，WorkBuddy 会话有积分时同时显示 `credits`。消息徽标显示当轮可用的用量，包括缓存读写；WorkBuddy 每条 assistant 消息或 `function_call` step 的 `rawUsage.credit` 会显示为对应消息的 credits。Codex 优先显示事件的 `last_token_usage`，也可以从相邻累计快照计算新增用量。缓存和推理用量可能已计入输入或输出，具体取决于来源。
 
 ## Token 统计口径
 

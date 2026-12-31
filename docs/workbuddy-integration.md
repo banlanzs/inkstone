@@ -63,7 +63,7 @@ Inkstone 直接读取 WorkBuddy（CodeBuddy 系桌面 / CLI 助手）的对话�
 | 会话标题 | `ai-title` 记录的 `aiTitle`（最后一条生效）；无 ai-title 的会话回退首条真实用户提问前 100 字 |
 | 模型名 | assistant 消息 `providerData.model`（随 step 更新，取会话内最后一次） |
 | usage | `providerData.usage`：`inputTokens` / `outputTokens`；缓存读取取 `inputTokensDetails[].cached_tokens` 之和，回退 `rawUsage.cache_read_input_tokens`；缓存写入取 `rawUsage.cache_creation_input_tokens` / `prompt_cache_write_tokens` |
-| 积分 | 扫描全部记录并累加 `providerData.rawUsage.credit`；assistant message 与 `function_call` 都可能携带积分。仅有 `original_credit` 时不计入实际消耗 |
+| 积分 | 扫描全部记录并累加 `providerData.rawUsage.credit`；assistant message 与 `function_call` 都可能携带积分，并写入对应 step 的 `usage.credits` 供消息徽标展示。仅有 `original_credit` 时不计入实际消耗 |
 | 工具调用与结果 | `function_call` → assistant 的 `tool_use` 块（`arguments` JSON 解析）；`function_call_result` → 独立 `{ type:'tool' }` 消息（`output.text` / `output[].text` 提取，`status=incomplete` 或文本以 `Error:` 开头标记 `isError`） |
 | 同一 step 归并 | `reasoning` / assistant `message` / `function_call` 共享 `providerData.messageId`，按 messageId 归拢为一条 assistant turn（reasoning → `thinking` 块、text → `text` 块、function_call → `tool_use` 块），与记录写入顺序无关 |
 | 中断 step | 被中断的 assistant step（无文本 / 无工具块，如错误返回的空消息）会被丢弃；有文本的错误返回仍展示 |
@@ -90,7 +90,7 @@ Inkstone 直接读取 WorkBuddy（CodeBuddy 系桌面 / CLI 助手）的对话�
 
 ## API 与统计
 
-- 会话响应含 `source: "workbuddy"`、标准化 messages、`credits`、sidecar 元数据（customName / tags / isFavorite）；`fileChanges` 恒为空数组（Diff 视图不适用）
+- 会话响应含 `source: "workbuddy"`、标准化 messages（每个 assistant step 的 `usage.credits` 为该消息积分）、`credits`、sidecar 元数据（customName / tags / isFavorite）；`fileChanges` 恒为空数组（Diff 视图不适用）
 - 统计接口新增 `totalCredits`，并在 `daily`、`byProject`、`byModel`、`byAgent` 中返回 `credits`。积分按记录中的实际模型归属，汇总结果四舍五入到两位小数；无积分的数据源默认 0
 - 统一列表 / 项目列表 / 会话详情 / 批量元数据 / 重命名·标签·收藏·软删除 / 全局搜索 / 统计（usage 聚合，模型名缺省 `workbuddy`）/ 时间线 / 标签聚合 / Prompt Library / 导出（JSON 为原始 JSONL 明文，Markdown 由 `buildWorkbuddyMarkdown` 生成）均已扩展
 - lite 列表模式只读文件前 64KB 取 `cwd` 与 `ai-title`，标题以短 ID 回退，全量 meta 由非 lite 读取兜底

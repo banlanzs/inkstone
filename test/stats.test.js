@@ -419,6 +419,10 @@ test('WorkBuddy credits sum rawUsage.credit from assistant and function_call ste
   assert.equal(stats.byAgent.workbuddy.credits, 2.3);
   assert.equal(stats.daily[0].credits, 2.3);
   assert.equal(detail.credits, 2.3);
+  assert.deepEqual(
+    detail.messages.map(message => message.usage && message.usage.credits || 0),
+    [1.25, 0.75, 0, 0.1, 0.2]
+  );
   assert.equal(stats.byModel.find(model => model.model === 'deepseek-v4.1-flash').credits, 2);
   assert.equal(stats.byModel.find(model => model.model === 'kimi-k3.2-flash').credits, 0.3);
 });

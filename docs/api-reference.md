@@ -140,6 +140,7 @@ Inkstone 后端在 `server.js` 中提供 14 个 RESTful API 端点。除导出�
 **消息格式**：
 - 用户消息：`{ type:"user", uuid, timestamp, text }`
 - 助手消息：`{ type:"assistant", uuid, timestamp, model, usage, gitBranch, blocks[] }`
+- `usage` 可包含 `credits`：WorkBuddy 将每个 assistant step 的 `rawUsage.credit` 写入对应消息，供会话详情逐条展示
 - `blocks` 类型：`text`（text）、`thinking`（thinking）、`tool_use`（name, input）、`tool_result`（content）
 - 连续 assistant 合并为一个 turn：blocks 拼接、usage 各字段累加、取较晚 timestamp 与最后一个 model
 
